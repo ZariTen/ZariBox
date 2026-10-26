@@ -314,16 +314,15 @@ fn create_policy(manifest: &Manifest, project_id: &str) -> Result<CreatePolicy> 
     })
 }
 
+fn sorted_unique<'a>(packages: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let set: std::collections::BTreeSet<&String> = packages.into_iter().collect();
+    set.into_iter().cloned().collect()
+}
+
 /// Rewrite the top-level `Packages:` block of a flat manifest, returning the
 /// packages that were added.
 fn merge_packages(manifest: &Manifest, installed: &[String]) -> Result<Vec<String>> {
-    let mut added: Vec<String> = installed
-        .iter()
-        .filter(|p| !manifest.packages.contains(p))
-        .cloned()
-        .collect();
-    added.sort();
-    added.dedup();
+    let added = sorted_unique(installed.iter().filter(|p| !manifest.packages.contains(p)));
     if added.is_empty() {
         return Ok(added);
     }
@@ -331,9 +330,7 @@ fn merge_packages(manifest: &Manifest, installed: &[String]) -> Result<Vec<Strin
         !manifest.is_agent_box(),
         "export only edits desktop manifests; add packages to Runtime.Packages manually"
     );
-    let mut merged: Vec<&String> = manifest.packages.iter().chain(&added).collect();
-    merged.sort();
-    merged.dedup();
+    let merged = sorted_unique(manifest.packages.iter().chain(&added));
     let block: String = std::iter::once("Packages:\n".to_string())
         .chain(merged.iter().map(|p| format!("  - {p}\n")))
         .collect();
@@ -583,15 +580,15 @@ impl Service {
         let _lock = store.lock(options.lock_timeout)?;
 
         let plan = self.plan_manifest(&manifest)?;
-        let exists = !plan.has(|a| matches!(a, Action::Create { .. }));
+        let missing = plan.has(|a| matches!(a, Action::Create { .. }));
         let recreate =
-            plan.has(|a| matches!(a, Action::Recreate { .. })) || (options.recreate && exists);
+            plan.has(|a| matches!(a, Action::Recreate { .. })) || (options.recreate && !missing);
         let force = options.force || options.recreate;
         ensure!(
             force || !(recreate || plan.requires_force),
             "plan contains destructive actions; rerun with --force"
         );
-        let needs_create = recreate || plan.has(|a| matches!(a, Action::Create { .. }));
+        let needs_create = recreate || missing;
 
         let mut rollback = Rollback::default();
         let result = self.reconcile(
@@ -835,11 +832,7 @@ impl Service {
         if !added.is_empty()
             && let Some(mut record) = store.load()?
         {
-            let mut packages: Vec<String> =
-                manifest.packages.iter().chain(&added).cloned().collect();
-            packages.sort();
-            packages.dedup();
-            record.applied_packages = packages;
+            record.applied_packages = sorted_unique(manifest.packages.iter().chain(&added));
             store.save(&mut record)?;
         }
         Ok(added)
