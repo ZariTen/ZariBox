@@ -147,12 +147,7 @@ impl Manifest {
     }
 
     pub fn profile(&self) -> Profile {
-        match (self.kind, self.security.profile) {
-            (Some(Kind::AgentBox), _) | (_, Some(ProfileName::Agent | ProfileName::Restricted)) => {
-                Profile::Agent
-            }
-            _ => Profile::Default,
-        }
+        effective_profile(self.kind, self.security.profile)
     }
 
     /// Requested network, defaulting by profile.
@@ -161,6 +156,16 @@ impl Manifest {
             Profile::Agent => Network::None,
             Profile::Default => Network::Host,
         })
+    }
+}
+
+/// AgentBoxes and the `agent`/`restricted` profile names select the hardened profile.
+fn effective_profile(kind: Option<Kind>, name: Option<ProfileName>) -> Profile {
+    match (kind, name) {
+        (Some(Kind::AgentBox), _) | (_, Some(ProfileName::Agent | ProfileName::Restricted)) => {
+            Profile::Agent
+        }
+        _ => Profile::Default,
     }
 }
 
@@ -251,7 +256,8 @@ struct RawRuntime {
 // ---------------------------------------------------------------------------
 // Validators
 
-fn is_name(text: &str) -> bool {
+/// Container names: 1-128 characters, alphanumeric first, then `[A-Za-z0-9_.-]`.
+pub fn is_name(text: &str) -> bool {
     let mut chars = text.chars();
     text.len() <= 128
         && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
@@ -363,10 +369,15 @@ pub fn find_manifest(arg: Option<&str>) -> Result<PathBuf> {
 pub fn load(path: &Path) -> Result<Manifest> {
     let text =
         std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    parse(&text, path)
+}
+
+/// Parse and validate manifest `text` as if it had been read from `path`.
+pub fn parse(text: &str, path: &Path) -> Result<Manifest> {
     let raw: RawManifest = if text.trim().is_empty() {
         RawManifest::default()
     } else {
-        serde_yaml::from_str(&text)
+        serde_yaml::from_str(text)
             .with_context(|| format!("invalid manifest {}", path.display()))?
     };
     validate(raw, path).with_context(|| format!("invalid manifest {}", path.display()))
@@ -426,11 +437,7 @@ fn validate(raw: RawManifest, path: &Path) -> Result<Manifest> {
         bail!("Runtime.Workdir must be an absolute container path");
     }
 
-    let agent = raw.kind == Some(Kind::AgentBox)
-        || matches!(
-            raw.security.profile,
-            Some(ProfileName::Agent | ProfileName::Restricted)
-        );
+    let agent = effective_profile(raw.kind, raw.security.profile) == Profile::Agent;
     for (index, mount) in raw.workspace.mounts.iter().enumerate() {
         ensure!(
             !mount.source.trim().is_empty(),
@@ -552,10 +559,7 @@ mod tests {
     use super::*;
 
     fn load_str(file: &str, body: &str) -> Result<Manifest> {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(file);
-        std::fs::write(&path, body).unwrap();
-        load(&path)
+        parse(body, &Path::new("/tmp").join(file))
     }
 
     fn error(body: &str) -> String {
