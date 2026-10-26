@@ -79,10 +79,7 @@ pub fn scaffold(options: InitOptions) -> Result<InitResult> {
         BoxKind::Agent => format!("agent-{}", options.lang.as_str()),
     };
 
-    let path = options.path.unwrap_or_else(|| match options.kind {
-        BoxKind::Desktop => PathBuf::from("devbox.yaml"),
-        BoxKind::Agent => PathBuf::from("agentbox.yaml"),
-    });
+    let path = options.path.unwrap_or_else(|| default_path(options.kind));
     let path = if path.as_os_str().is_empty() {
         bail!("output path must not be empty");
     } else {
@@ -117,6 +114,14 @@ pub fn scaffold(options: InitOptions) -> Result<InitResult> {
         name: name.to_string(),
         overwritten,
     })
+}
+
+/// Output file used when `--path` is not given (relative to the working directory).
+fn default_path(kind: BoxKind) -> PathBuf {
+    match kind {
+        BoxKind::Desktop => PathBuf::from("devbox.yaml"),
+        BoxKind::Agent => PathBuf::from("agentbox.yaml"),
+    }
 }
 
 fn is_safe_name(name: &str) -> bool {
@@ -428,19 +433,18 @@ mod tests {
     #[test]
     fn default_paths_and_name_validation() {
         let dir = tempdir().unwrap();
-        let cwd = std::env::current_dir().unwrap();
-        std::env::set_current_dir(dir.path()).unwrap();
+        // Changing the working directory here would race with other tests.
+        assert_eq!(default_path(BoxKind::Agent), PathBuf::from("agentbox.yaml"));
+        assert_eq!(default_path(BoxKind::Desktop), PathBuf::from("devbox.yaml"));
         let result = scaffold(InitOptions {
             kind: BoxKind::Agent,
             lang: AgentLang::Python,
             name: None,
             force: false,
-            path: None,
+            path: Some(dir.path().join("agentbox.yaml")),
         })
         .unwrap();
-        assert_eq!(result.path, PathBuf::from("agentbox.yaml"));
         assert_eq!(result.name, "coding-agent");
-        std::env::set_current_dir(cwd).unwrap();
 
         let err = scaffold(InitOptions {
             kind: BoxKind::Desktop,
