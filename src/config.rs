@@ -334,7 +334,7 @@ pub fn find_manifest(arg: Option<&str>) -> Result<PathBuf> {
     if let Some(arg) = arg.filter(|a| !a.is_empty()) {
         return [arg.to_string(), format!("{arg}.yaml"), format!("{arg}.yml")]
             .into_iter()
-            .map(PathBuf::from)
+            .map(|candidate| paths::expand(&candidate))
             .find(|candidate| candidate.is_file())
             .with_context(|| format!("manifest not found: {arg}"));
     }

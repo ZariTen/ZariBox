@@ -380,18 +380,14 @@ impl Service {
     pub fn load(&self, target: Option<&str>) -> Result<Manifest> {
         let path = match target {
             Some(target) if !target.is_empty() => {
-                let direct = paths::expand(target);
-                if direct.is_file() {
-                    direct
-                } else if target.contains('/')
-                    || target.ends_with(".yaml")
-                    || target.ends_with(".yml")
-                {
+                let found = config::find_manifest(Some(target));
+                let looks_like_path =
+                    target.contains('/') || target.ends_with(".yaml") || target.ends_with(".yml");
+                if looks_like_path {
                     // Clearly a path: don't fall back to container-name lookup.
-                    config::find_manifest(Some(target))?
+                    found?
                 } else {
-                    config::find_manifest(Some(target))
-                        .or_else(|_| manifest_for_container(target))?
+                    found.or_else(|_| manifest_for_container(target))?
                 }
             }
             _ => config::find_manifest(None)?,
