@@ -6,6 +6,7 @@ use std::time::Duration;
 use nix::unistd::Uid;
 use serde::Serialize;
 
+use crate::logging;
 use crate::paths;
 use crate::process::{self, RunOptions};
 use crate::state;
@@ -32,10 +33,10 @@ impl Status {
 
     fn color(self) -> &'static str {
         match self {
-            Self::Pass => crate::logging::ANSI_GRN,
-            Self::Fail => crate::logging::ANSI_RED,
-            Self::Warn => crate::logging::ANSI_YLW,
-            Self::Info => crate::logging::ANSI_BLU,
+            Self::Pass => logging::GRN,
+            Self::Fail => logging::RED,
+            Self::Warn => logging::YLW,
+            Self::Info => logging::BLU,
         }
     }
 }
@@ -49,20 +50,6 @@ fn check_title(id: &str) -> &str {
         "state_dir" => "State directory",
         "mcp_root" => "MCP project root",
         other => other,
-    }
-}
-
-fn paint(color: &str, text: &str, colorize: bool) -> String {
-    if colorize {
-        format!(
-            "{}{}{}{}",
-            color,
-            crate::logging::ANSI_BOLD,
-            text,
-            crate::logging::ANSI_RST
-        )
-    } else {
-        text.to_string()
     }
 }
 
@@ -364,7 +351,7 @@ fn probe_podman_info() -> Result<PodmanInfo, String> {
 
 /// Human-readable multi-line summary (ANSI colors when stdout is a TTY).
 pub fn render(report: &Report) -> String {
-    let colorize = crate::logging::stdout_color();
+    let colorize = logging::stdout_color();
     let failed = report
         .checks
         .iter()
@@ -377,20 +364,20 @@ pub fn render(report: &Report) -> String {
         .count();
 
     let headline = if report.ok && warned == 0 {
-        paint(
-            crate::logging::ANSI_GRN,
+        logging::paint(
+            logging::GRN,
             "ZariBox doctor -- all checks passed",
             colorize,
         )
     } else if report.ok {
-        paint(
-            crate::logging::ANSI_YLW,
+        logging::paint(
+            logging::YLW,
             &format!("ZariBox doctor -- passed with {warned} warning(s)"),
             colorize,
         )
     } else {
-        paint(
-            crate::logging::ANSI_RED,
+        logging::paint(
+            logging::RED,
             &format!("ZariBox doctor -- {failed} failed, {warned} warning(s)"),
             colorize,
         )
@@ -408,7 +395,7 @@ pub fn render(report: &Report) -> String {
     lines.push(String::new());
     for check in &report.checks {
         let tag_plain = check.status.tag();
-        let tag = paint(check.status.color(), tag_plain, colorize);
+        let tag = logging::paint(check.status.color(), tag_plain, colorize);
         let title = check_title(check.id);
         let pad = " ".repeat(title_width.saturating_sub(title.chars().count()));
         // Keep the status column fixed-width on the plain tag so ANSI codes do not

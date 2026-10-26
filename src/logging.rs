@@ -3,10 +3,10 @@
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const RED: &str = "\x1b[0;31m";
-const GRN: &str = "\x1b[0;32m";
-const YLW: &str = "\x1b[0;33m";
-const BLU: &str = "\x1b[0;34m";
+pub(crate) const RED: &str = "\x1b[0;31m";
+pub(crate) const GRN: &str = "\x1b[0;32m";
+pub(crate) const YLW: &str = "\x1b[0;33m";
+pub(crate) const BLU: &str = "\x1b[0;34m";
 const BOLD: &str = "\x1b[1m";
 const RST: &str = "\x1b[0m";
 
@@ -27,81 +27,82 @@ pub fn stdout_color() -> bool {
     COLOR_ENABLED.load(Ordering::Relaxed) && std::io::stdout().is_terminal()
 }
 
-pub(crate) const ANSI_RED: &str = RED;
-pub(crate) const ANSI_GRN: &str = GRN;
-pub(crate) const ANSI_YLW: &str = YLW;
-pub(crate) const ANSI_BLU: &str = BLU;
-pub(crate) const ANSI_BOLD: &str = BOLD;
-pub(crate) const ANSI_RST: &str = RST;
+fn stderr_color() -> bool {
+    COLOR_ENABLED.load(Ordering::Relaxed) && std::io::stderr().is_terminal()
+}
 
-fn format(color: &str, label: &str, message: &str, tty: bool) -> String {
-    if COLOR_ENABLED.load(Ordering::Relaxed) && tty {
-        format!("{color}{BOLD}{label}{RST} {message}")
+/// `text` in bold `color` when `colorize` is set, otherwise unchanged.
+pub(crate) fn paint(color: &str, text: &str, colorize: bool) -> String {
+    if colorize {
+        format!("{color}{BOLD}{text}{RST}")
     } else {
-        format!("{label} {message}")
+        text.to_string()
     }
 }
 
-fn stdout_line(line: &str) {
-    let mut stdout = std::io::stdout().lock();
-    let _ = writeln!(stdout, "{line}");
-    let _ = stdout.flush();
+fn line(color: &str, label: &str, message: &str, colorize: bool) -> String {
+    format!("{} {message}", paint(color, label, colorize))
+}
+
+/// Write one line, ignoring a closed stream (e.g. `zaribox list | head`).
+fn write_line(mut out: impl Write, text: &str) {
+    let _ = writeln!(out, "{text}");
+    let _ = out.flush();
 }
 
 pub fn log(message: &str) {
-    stdout_line(&format(
-        BLU,
-        "[zaribox]",
-        message,
-        std::io::stdout().is_terminal(),
-    ));
+    print(&line(BLU, "[zaribox]", message, stdout_color()));
 }
 
 pub fn ok(message: &str) {
-    stdout_line(&format(
-        GRN,
-        "  ok",
-        message,
-        std::io::stdout().is_terminal(),
-    ));
+    print(&line(GRN, "  ok", message, stdout_color()));
 }
 
 pub fn warn(message: &str) {
-    stdout_line(&format(
-        YLW,
-        "  warn",
-        message,
-        std::io::stdout().is_terminal(),
-    ));
+    print(&line(YLW, "  warn", message, stdout_color()));
 }
 
 /// Same as [`warn`], but on stderr so it cannot corrupt captured command output.
 pub fn warn_stderr(message: &str) {
-    let line = format(YLW, "  warn", message, std::io::stderr().is_terminal());
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{line}");
-    let _ = stderr.flush();
+    write_line(
+        std::io::stderr().lock(),
+        &line(YLW, "  warn", message, stderr_color()),
+    );
 }
 
 /// A step the user is waiting on. No-op unless [`set_progress_enabled`] was called.
 /// Written to stderr so a redirected summary stays machine-free of progress noise.
 pub fn progress(message: &str) {
-    if !PROGRESS_ENABLED.load(Ordering::Relaxed) {
-        return;
+    if PROGRESS_ENABLED.load(Ordering::Relaxed) {
+        write_line(
+            std::io::stderr().lock(),
+            &line(BLU, "[zaribox]", message, stderr_color()),
+        );
     }
-    let line = format(BLU, "[zaribox]", message, std::io::stderr().is_terminal());
-    let mut stderr = std::io::stderr().lock();
-    let _ = writeln!(stderr, "{line}");
-    let _ = stderr.flush();
 }
 
 pub fn err(message: &str) {
-    let line = format(RED, "  error", message, std::io::stderr().is_terminal());
+    // Flush pending stdout first so the error lands after it in a shared terminal.
     let _ = std::io::stdout().flush();
-    let _ = writeln!(std::io::stderr().lock(), "{line}");
+    write_line(
+        std::io::stderr().lock(),
+        &line(RED, "  error", message, stderr_color()),
+    );
 }
 
-/// `print()` equivalent that ignores a closed stdout.
+/// Print a line to stdout, ignoring a closed stdout.
 pub fn print(text: &str) {
-    stdout_line(text);
+    write_line(std::io::stdout().lock(), text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paint_and_line_format() {
+        assert_eq!(paint(RED, "x", false), "x");
+        assert_eq!(paint(RED, "x", true), "\x1b[0;31m\x1b[1mx\x1b[0m");
+        assert_eq!(line(GRN, "  ok", "done", false), "  ok done");
+    }
 }
