@@ -254,10 +254,7 @@ impl Output {
     /// Machine-readable envelope. Human mode renders each result itself.
     fn emit(&self, data: impl Serialize) -> Result<()> {
         let value = serde_json::to_value(data)?;
-        let text = envelope(self.command, value, None);
-        let mut stdout = std::io::stdout().lock();
-        // A closed pipe (e.g. `| head`) is not an error.
-        let _ = writeln!(stdout, "{text}");
+        print(&envelope(self.command, value, None));
         Ok(())
     }
 
@@ -530,10 +527,6 @@ fn render_init(result: &init::InitResult) -> String {
     )
 }
 
-fn render_doctor(report: &doctor::Report) -> String {
-    doctor::render(report)
-}
-
 fn exec_notes(result: &ExecResult) -> Vec<String> {
     let mut notes = Vec::new();
     if result.timed_out {
@@ -571,19 +564,16 @@ fn print_exec(result: &ExecResult) {
 fn run(service: &Service, command: Command, out: &Output) -> Result<u8> {
     match command {
         Command::Init {
-            desktop,
+            desktop: _, // Desktop is the default; the flag only documents intent.
             agent,
             lang,
             name,
             force,
             path,
         } => {
-            let _ = service;
             let kind = if agent {
                 BoxKind::Agent
             } else {
-                // --desktop or neither: desktop is the default scaffold.
-                let _ = desktop;
                 BoxKind::Desktop
             };
             let result = init::scaffold(InitOptions {
@@ -679,7 +669,7 @@ fn run(service: &Service, command: Command, out: &Output) -> Result<u8> {
         }
         Command::Doctor => {
             let report = doctor::run();
-            out.show(&report, || print(&render_doctor(&report)))?;
+            out.show(&report, || print(&doctor::render(&report)))?;
             return Ok(if report.ok { 0 } else { 1 });
         }
         Command::Cleanup => {
