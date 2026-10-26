@@ -50,6 +50,8 @@ impl Env for SystemEnv {
     }
 }
 
+/// Fixed environments for tests.
+#[cfg(test)]
 impl Env for HashMap<String, String> {
     fn var(&self, key: &str) -> Option<String> {
         self.get(key).cloned()
