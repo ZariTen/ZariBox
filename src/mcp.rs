@@ -276,6 +276,7 @@ impl Tools {
         })
     }
 
+    /// Resolve `path` (relative paths are taken from the project root).
     fn inside_root(&self, path: &Path) -> Result<PathBuf> {
         let resolved = paths::canonical(self.root.join(path));
         ensure!(
@@ -285,6 +286,13 @@ impl Tools {
             resolved.display()
         );
         Ok(resolved)
+    }
+
+    /// Check that a loaded manifest lives inside the project root. Unlike
+    /// [`Self::inside_root`], a relative path here is relative to the working
+    /// directory, which is where the manifest lookup found it.
+    fn manifest_inside_root(&self, manifest_path: &Path) -> Result<PathBuf> {
+        self.inside_root(&paths::canonical(manifest_path))
     }
 
     fn load(&self, path: &Path) -> Result<Manifest> {
@@ -307,7 +315,7 @@ impl Tools {
             self.load(&self.inside_root(direct)?)?
         } else {
             let config = self.service.load(Some(target))?;
-            self.inside_root(&config.path)?;
+            self.manifest_inside_root(&config.path)?;
             config
         };
         ensure!(
@@ -714,6 +722,23 @@ mod tests {
                 .unwrap()
                 .len(),
             0
+        );
+    }
+
+    #[test]
+    fn name_lookup_checks_manifest_against_working_directory() {
+        let sandbox = Sandbox::new();
+        let tools = tools(&sandbox);
+        // A name lookup can return a path relative to the working directory
+        // (here the crate root), which is outside the sandboxed MCP root.
+        let error = tools
+            .manifest_inside_root(Path::new("agent.yaml"))
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("outside the MCP project root"));
+        assert!(
+            tools
+                .manifest_inside_root(&sandbox.dir.path().join("agent.yaml"))
+                .is_ok()
         );
     }
 
