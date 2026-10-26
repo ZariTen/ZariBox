@@ -819,7 +819,12 @@ impl Service {
         logging::progress(&format!("reading installed packages from '{name}'"));
         let script = pkgmgr::list_script(PackageManager::detect(&manifest.image));
         let command = ["sh".to_string(), "-c".to_string(), script];
-        let output = self.backend.exec(name, &command, &ExecOptions::default())?;
+        // A failed listing must not be mistaken for "nothing new installed".
+        let options = ExecOptions {
+            check: true,
+            ..ExecOptions::default()
+        };
+        let output = self.backend.exec(name, &command, &options)?;
         let installed: Vec<String> = output
             .stdout
             .lines()
@@ -1006,6 +1011,7 @@ pub(crate) mod tests {
         pub calls: Vec<String>,
         pub installed: String,
         pub fail_create: bool,
+        pub fail_exec: bool,
     }
 
     #[derive(Clone, Default)]
@@ -1028,11 +1034,18 @@ pub(crate) mod tests {
             state.containers.insert(request.name.into(), labels);
             Ok(())
         }
-        fn exec(&self, name: &str, command: &[String], _: &ExecOptions) -> Result<Output> {
+        fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output> {
             let mut state = self.0.borrow_mut();
             state
                 .calls
                 .push(format!("exec {name} {}", command.join(" ")));
+            if state.fail_exec {
+                ensure!(!options.check, "exec failed");
+                return Ok(Output {
+                    exit_code: 1,
+                    ..Output::default()
+                });
+            }
             Ok(Output {
                 stdout: state.installed.clone(),
                 ..Output::default()
@@ -1269,6 +1282,22 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("does not exist")
+        );
+    }
+
+    #[test]
+    fn export_fails_when_package_listing_fails() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\nPackages:\n  - git\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().fail_exec = true;
+        assert!(service.export("dev").is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "Image: archlinux\nPackages:\n  - git\n"
         );
     }
 
