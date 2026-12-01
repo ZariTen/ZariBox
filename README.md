@@ -109,9 +109,9 @@ It can't access DevBoxes, open interactive shells or run agent commands as root.
 | --- | --- |
 | `init` | Write a starter DevBox or AgentBox file. |
 | `validate` | Check a file without changing anything. |
-| `plan` | Show what `create` would do. |
+| `plan` | Preview changes, why a rebuild is needed, and whether to pass `--force`. |
 | `create` | Build or update a box. |
-| `status` | Show a box's config, packages and state. |
+| `status` | Report runtime state separately from configuration and package drift. |
 | `enter` | Open a shell in a DevBox. |
 | `exec` | Run one command in a box. |
 | `export` | Add packages installed in the box to its file. |
@@ -121,6 +121,32 @@ It can't access DevBoxes, open interactive shells or run agent commands as root.
 | `doctor` | Check that Podman and ZariBox are set up. |
 
 Run `zaribox COMMAND --help` for details.
+
+Rebuilding replaces the container's writable layer, not its host-backed home
+or bind mount sources. Changed mount mappings may point the new box at different
+host paths. `plan` reports changed field names without printing their values. The
+field diff covers manifest inputs and resolved paths (such as bind sources), not
+the full Podman configuration or process environment flags such as
+`ZARIBOX_PODMAN_RELABEL`. An older AgentBox startup policy is a separate rebuild
+reason even when the manifest hasn't changed.
+
+`status` compares against ZariBox's last applied record, not a live inventory of
+installed packages. It shows the desired image reference separately from the
+live container's image digest. A missing runtime or an unknown package baseline
+has no install/remove delta; use `plan` to preview provisioning. If the live
+container has replaced the recorded runtime ID, `plan` requires a rebuild and
+does not reuse the old package baseline. Older records without a runtime ID
+still reconcile by name and aggregate digest, but `status` cannot verify their
+package baseline or report their configuration as fully in sync. The aggregate
+digest cannot detect label-only changes in those records. CLI `--json` and MCP
+`zaribox_plan` / `zaribox_status` expose the same plan and status data.
+
+Field fingerprints are HMACs bound to the runtime ID with a random local project
+key. The key lives outside `state.json` in a separate `0600` file next to the
+project lock; don't share that file or copy the whole state tree when sharing a
+record. Without the key, a record cannot provide a field diff. The original
+unkeyed aggregate digest is retained for compatibility with older ZariBox
+versions; project state and plan JSON should still be treated as private.
 
 ZariBox takes the project lock first and then the Podman runtime-name lock for
 operations that change or start containers. The name lock is shared by projects

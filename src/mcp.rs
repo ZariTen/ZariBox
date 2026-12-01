@@ -871,6 +871,44 @@ mod tests {
     }
 
     #[test]
+    fn plan_and_status_expose_rebuild_and_drift_in_structured_content() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("agent.yaml", AGENT);
+        let tools = tools(&sandbox);
+        let status = || {
+            call(&tools, "zaribox_status", json!({ "target": "agent.yaml" }))["result"]
+                ["structuredContent"].clone()
+        };
+        assert_eq!(status()["runtime_state"], "missing");
+        let created = call(
+            &tools,
+            "zaribox_create",
+            json!({ "manifest": "agent.yaml" }),
+        );
+        assert_eq!(created["result"]["isError"], false);
+        std::fs::write(
+            path,
+            format!("{AGENT}Metadata:\n  Labels: {{ team: demo }}\n"),
+        )
+        .unwrap();
+        let response = call(&tools, "zaribox_plan", json!({ "manifest": "agent.yaml" }));
+        let plan = &response["result"]["structuredContent"];
+        assert_eq!(plan["requires_force"], true);
+        assert_eq!(plan["rebuild"]["changed_fields"], json!(["labels"]));
+        assert_eq!(
+            plan["rebuild"]["field_diff_scope"],
+            "manifest_and_resolved_paths"
+        );
+        assert_eq!(plan["rebuild"]["preserves"]["home"], true);
+        let status = status();
+        assert_eq!(status["runtime_state"], "running");
+        assert_eq!(status["config_state"], "drifted");
+        assert_eq!(status["package_state"], "in_sync");
+        assert!(status["desired_image"].is_string());
+        assert_eq!(status["live_image_digest"], "sha256:feed");
+    }
+
+    #[test]
     fn name_lookup_uses_scoped_record_not_implicit_filename() {
         let sandbox = Sandbox::new();
         sandbox.manifest("agent.yaml", AGENT);

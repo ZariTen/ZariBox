@@ -29,8 +29,8 @@ pub const LABEL_MANAGED: &str = "io.zaribox.managed";
 pub const LABEL_HOME: &str = "io.zaribox.home";
 pub const LABEL_PROFILE: &str = "io.zaribox.security-profile";
 pub const LABEL_PROJECT: &str = "io.zaribox.project-id";
-const LABEL_AGENT_START_POLICY: &str = "io.zaribox.agent-start-policy";
-const AGENT_START_POLICY: &str = "keep-id-user-env-v1";
+pub(crate) const LABEL_AGENT_START_POLICY: &str = "io.zaribox.agent-start-policy";
+pub(crate) const AGENT_START_POLICY: &str = "keep-id-user-env-v1";
 const RESERVED_LABELS: &[&str] = &[
     LABEL_MANAGED,
     LABEL_HOME,
@@ -742,6 +742,9 @@ pub trait Backend {
     fn remove(&self, name: &str) -> Result<()>;
     fn rename(&self, name: &str, new_name: &str) -> Result<()>;
     fn label(&self, name: &str, key: &str) -> Result<Option<String>>;
+    fn agent_start_policy_current(&self, id: &str) -> Result<bool> {
+        Ok(self.label(id, LABEL_AGENT_START_POLICY)?.as_deref() == Some(AGENT_START_POLICY))
+    }
     fn image_digest(&self, name: &str) -> Result<Option<String>>;
     fn is_running(&self, name: &str) -> Result<bool>;
 }
@@ -1013,7 +1016,7 @@ impl PodmanBackend {
             // Older AgentBoxes may persist manifest environment variables in
             // their OCI config, which even a provisioning shell would inherit.
             ensure!(
-                self.label(name, LABEL_AGENT_START_POLICY)?.as_deref() == Some(AGENT_START_POLICY),
+                self.agent_start_policy_current(name)?,
                 "AgentBox startup policy is outdated; rebuild with 'zaribox create --recreate'"
             );
             return self.lifecycle("start", &[], name);

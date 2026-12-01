@@ -16,7 +16,7 @@ use crate::init::{self, AgentLang, BoxKind, InitOptions};
 use crate::logging::{err, log, print, set_color_enabled, set_progress_enabled, warn, warn_stderr};
 use crate::service::{
     Action, BoxSummary, DEFAULT_LOCK_TIMEOUT, EnsureOptions, ExecRequest, ExecResult, Operation,
-    Plan, Service, Status, Validation,
+    Plan, RebuildReason, RuntimeState, Service, Status, SyncState, Validation,
 };
 
 const AFTER_HELP: &str = "\
@@ -360,8 +360,34 @@ fn render_plan(plan: &Plan) -> String {
             ""
         };
         let (verb, detail) = match &planned.action {
-            Action::Create { image } => ("create", image.clone()),
-            Action::Recreate { .. } => ("recreate", "container identity changed".into()),
+            Action::Create { image } => ("create", format!("{image} (container missing)")),
+            Action::Recreate { .. } => (
+                "recreate",
+                match &plan.rebuild {
+                    Some(rebuild) => match rebuild.reason {
+                        RebuildReason::ConfigChanged => {
+                            format!(
+                                "changed fields: {} (manifest and resolved paths only)",
+                                rebuild.changed_fields.join(", ")
+                            )
+                        }
+                        RebuildReason::LegacyIdentityChanged => {
+                            "configuration changed; legacy state has no field-level baseline".into()
+                        }
+                        RebuildReason::NoAppliedRecord => "no applied configuration record".into(),
+                        RebuildReason::RuntimeIdentityChanged => {
+                            "runtime does not match the applied record".into()
+                        }
+                        RebuildReason::AgentStartupPolicyOutdated => {
+                            "AgentBox startup policy is outdated".into()
+                        }
+                        RebuildReason::FingerprintBaselineUnavailable => {
+                            "local configuration fingerprint baseline unavailable".into()
+                        }
+                    },
+                    None => "container identity changed".into(),
+                },
+            ),
             Action::InstallPackages { packages } => ("install", packages.join(", ")),
             Action::RemovePackages { packages } => ("remove", packages.join(", ")),
             Action::RunPostInstall { count } => (
@@ -371,35 +397,57 @@ fn render_plan(plan: &Plan) -> String {
         };
         lines.push(format!("  {verb:<12}  {detail}{mark}"));
     }
-    if plan.requires_force {
-        lines.push(String::new());
-        lines.push("Destructive actions need --force.".into());
+    if plan.rebuild.is_some() {
+        lines.push(
+            "  Kept on the host: box home and bind mount sources. Mount mappings can change."
+                .into(),
+        );
+        lines.push("  Replaced: container writable layer.".into());
+    } else if plan.legacy_baseline {
+        lines.push("  Limited comparison: legacy state has no field-level baseline.".into());
+    } else if plan.actions.is_empty() {
+        lines.push("  No changes planned.".into());
     }
+    lines.push(String::new());
+    lines.push(if plan.requires_force {
+        "Destructive actions need --force.".into()
+    } else {
+        "No --force needed.".into()
+    });
     lines.join("\n")
 }
 
 fn render_status(status: &Status) -> String {
     let digest = status
-        .image_digest
+        .live_image_digest
         .as_deref()
         .map(short_digest)
         .unwrap_or_else(|| "none".into());
+    let runtime = match status.runtime_state {
+        RuntimeState::Missing => "missing",
+        RuntimeState::Stopped => "stopped",
+        RuntimeState::Running => "running",
+    };
+    let sync = |state| match state {
+        SyncState::NotApplicable => "not applicable",
+        SyncState::Unknown => "unknown (no verified baseline)",
+        SyncState::InSync => "in sync",
+        SyncState::Drifted => "drifted",
+        SyncState::LegacyMatch => "legacy digest matches (limited comparison)",
+    };
     let mut rows = vec![
-        (
-            "exists",
-            if status.exists { "yes" } else { "no" }.to_string(),
-        ),
-        (
-            "in sync",
-            if status.config_in_sync { "yes" } else { "no" }.to_string(),
-        ),
-        ("image", status.image.clone()),
-        ("digest", digest),
+        ("runtime", runtime.into()),
+        ("config", sync(status.config_state).into()),
+        ("package state", sync(status.package_state).into()),
+        ("desired image", status.desired_image.clone()),
+        ("live digest", digest),
         ("profile", status.security_profile.as_str().to_string()),
         ("packages", join_or_none(&status.desired_packages)),
-        ("install", join_or_none(&status.install)),
-        ("remove", join_or_none(&status.remove)),
     ];
+    if matches!(status.package_state, SyncState::InSync | SyncState::Drifted) {
+        rows.push(("install", join_or_none(&status.install)));
+        rows.push(("remove", join_or_none(&status.remove)));
+    }
     if let Some(at) = status.expires_at {
         rows.push(("expires", format_expiry(at)));
     }
@@ -859,6 +907,32 @@ mod tests {
     }
 
     #[test]
+    fn human_plan_explains_rebuild_retention_and_force() {
+        use crate::service::tests::{Sandbox, service};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, _) = service();
+        let initial = render_plan(&service.plan(path.to_str()).unwrap());
+        assert!(initial.contains("container missing"), "{initial}");
+        assert!(initial.contains("No --force needed."), "{initial}");
+        service
+            .ensure(path.to_str(), EnsureOptions::default())
+            .unwrap();
+        std::fs::write(&path, "Image: ubuntu\n").unwrap();
+        let plan = render_plan(&service.plan(path.to_str()).unwrap());
+        for text in [
+            "changed fields: image",
+            "home",
+            "bind mount",
+            "writable layer",
+            "need --force",
+        ] {
+            assert!(plan.contains(text), "{plan}");
+        }
+    }
+
+    #[test]
     fn human_summaries() {
         use crate::config::Profile;
         use crate::service::PlannedAction;
@@ -902,12 +976,14 @@ archbox  valid
             ],
             requires_force: true,
             identity_digest: "abc".into(),
+            legacy_baseline: false,
+            rebuild: None,
         };
         assert_eq!(
             render_plan(&plan),
             "\
 archbox  /tmp/archbox.yaml
-  create        docker.io/library/archlinux:latest
+  create        docker.io/library/archlinux:latest (container missing)
   remove        vim  (destructive)
 
 Destructive actions need --force."
@@ -919,12 +995,15 @@ Destructive actions need --force."
             config_path: PathBuf::from("/tmp/archbox.yaml"),
             exists: true,
             config_in_sync: true,
+            runtime_state: crate::service::RuntimeState::Running,
+            config_state: crate::service::SyncState::InSync,
+            package_state: crate::service::SyncState::InSync,
             desired_packages: vec!["git".into()],
             applied_packages: vec!["git".into()],
             install: Vec::new(),
             remove: Vec::new(),
-            image: "docker.io/library/archlinux:latest".into(),
-            image_digest: Some(
+            desired_image: "docker.io/library/archlinux:latest".into(),
+            live_image_digest: Some(
                 "sha256:f3691b4dde62ba4c4b6f0ae2c1fbf28e8c0c8c4b9a35c7e06dc1f70e21aa29f6".into(),
             ),
             security_profile: Profile::Default,
@@ -934,15 +1013,16 @@ Destructive actions need --force."
             render_status(&status),
             "\
 archbox
-  exists    yes
-  in sync   yes
-  image     docker.io/library/archlinux:latest
-  digest    sha256:f3691b4dde62...
-  profile   default
-  packages  git
-  install   none
-  remove    none
-  path      /tmp/archbox.yaml"
+  runtime        running
+  config         in sync
+  package state  in sync
+  desired image  docker.io/library/archlinux:latest
+  live digest    sha256:f3691b4dde62...
+  profile        default
+  packages       git
+  install        none
+  remove         none
+  path           /tmp/archbox.yaml"
         );
 
         let listed = vec![BoxSummary {

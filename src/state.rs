@@ -6,23 +6,26 @@
 //! ```text
 //! projects/<project-id>/state.json   ProjectRecord
 //! locks/<project-id>.lock            advisory lock file
+//! locks/<project-id>.identity-key    private local key (not in ProjectRecord)
 //! sessions/<operation-id>.json       in-flight operation lease
 //! ```
 //! Mutators acquire the project lock first, then the runtime-name lock, and
 //! hold both through rollback. Runtime locks are outside the configurable state
 //! root so projects with different state directories share the same name lock.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::config::{Manifest, Mount, Network, Profile, Resources, StringMap};
+use crate::engine::MountSpec;
 use crate::paths;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -32,10 +35,11 @@ const SESSION_LEASE: Duration = Duration::from_secs(3600);
 // Utilities
 
 pub fn sha256_hex(data: impl AsRef<[u8]>) -> String {
-    Sha256::digest(data)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&Sha256::digest(data))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Seconds since the Unix epoch.
@@ -93,9 +97,9 @@ fn remove_if_exists(path: &Path) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Identity digest and package drift
 
-/// Everything that requires recreating the container when it changes.
+/// The original identity encoding. Keep it unchanged for older project records.
 #[derive(Serialize)]
-struct Identity<'a> {
+struct LegacyIdentity<'a> {
     name: &'a str,
     image: &'a str,
     home_dir: Option<&'a Path>,
@@ -122,9 +126,8 @@ pub fn effective_resources(manifest: &Manifest) -> Resources {
     resources
 }
 
-/// SHA-256 over the canonical JSON form of the container identity.
-pub fn identity_digest(manifest: &Manifest) -> String {
-    let identity = Identity {
+fn legacy_identity(manifest: &Manifest) -> LegacyIdentity<'_> {
+    LegacyIdentity {
         name: &manifest.name,
         image: &manifest.image,
         home_dir: manifest.home_dir.as_deref(),
@@ -138,8 +141,105 @@ pub fn identity_digest(manifest: &Manifest) -> String {
         profile: manifest.profile(),
         resources: effective_resources(manifest),
         read_only_root: manifest.security.read_only_root_filesystem,
-    };
-    sha256_hex(serde_json::to_vec(&identity).expect("identity serialises"))
+    }
+}
+
+/// Original aggregate digest, also preserved in new records for downgrade compatibility.
+pub fn identity_digest(manifest: &Manifest) -> String {
+    sha256_hex(serde_json::to_vec(&legacy_identity(manifest)).expect("identity serialises"))
+}
+
+pub(crate) type IdentityKey = [u8; 32];
+
+/// HMAC-SHA256 with a fixed 32-byte key (SHA-256's block size is 64 bytes).
+fn hmac_sha256(key: &IdentityKey, data: &[&[u8]]) -> IdentityKey {
+    let mut ipad = [0x36; 64];
+    let mut opad = [0x5c; 64];
+    for (i, byte) in key.iter().enumerate() {
+        ipad[i] ^= byte;
+        opad[i] ^= byte;
+    }
+    let mut inner = Sha256::new_with_prefix(ipad);
+    for part in data {
+        inner.update(part);
+    }
+    let mut outer = Sha256::new_with_prefix(opad);
+    outer.update(inner.finalize());
+    outer.finalize().into()
+}
+
+/// Stores keyed field fingerprints, not values. This is not a full OCI policy snapshot.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct IdentityFields(BTreeMap<String, String>);
+
+impl IdentityFields {
+    const KEY_CHECK: &str = "_key_check";
+
+    pub(crate) fn new(
+        manifest: &Manifest,
+        home: &Path,
+        mounts: &[MountSpec],
+        key: &IdentityKey,
+        runtime_id: &str,
+    ) -> Self {
+        use serde_json::{Value, json, to_value};
+
+        let Value::Object(mut fields) =
+            to_value(legacy_identity(manifest)).expect("identity serialises")
+        else {
+            unreachable!("identity is an object");
+        };
+        let home = home.to_string_lossy();
+        // PodmanBackend uses the same home path for the default working directory.
+        let home = home.trim_end_matches('/');
+        fields.insert("home_dir".into(), json!(home));
+        fields.insert(
+            "mounts".into(),
+            json!(
+                mounts
+                    .iter()
+                    .map(|mount| (
+                        mount.source.to_string_lossy(),
+                        &mount.target,
+                        &mount.options
+                    ))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        fields.insert(
+            "workdir".into(),
+            json!(manifest.workdir.as_deref().unwrap_or(home)),
+        );
+        fields.insert("labels".into(), json!(manifest.labels));
+        // A different runtime gets a distinct derived key even for identical manifests.
+        let key = hmac_sha256(
+            key,
+            &[b"zaribox applied fields v1\0", runtime_id.as_bytes()],
+        );
+        fields.insert(Self::KEY_CHECK.into(), Value::Null);
+        Self(
+            fields
+                .into_iter()
+                .map(|(field, value)| {
+                    let hash = hmac_sha256(
+                        &key,
+                        &[field.as_bytes(), b"\0", value.to_string().as_bytes()],
+                    );
+                    (field, hex(&hash))
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn changed_since(&self, applied: &Self) -> Option<Vec<String>> {
+        (self.0[Self::KEY_CHECK] == *applied.0.get(Self::KEY_CHECK)?).then(|| {
+            self.0
+                .iter()
+                .filter(|(field, hash)| applied.0.get(*field) != Some(*hash))
+                .map(|(field, _)| field.clone())
+                .collect()
+        })
+    }
 }
 
 /// Packages to install and remove, each sorted and de-duplicated.
@@ -189,6 +289,10 @@ pub struct ProjectRecord {
     pub container_name: String,
     pub backend: String,
     pub applied_identity_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_runtime_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_fields: Option<IdentityFields>,
     #[serde(default)]
     pub applied_packages: Vec<String>,
     #[serde(default)]
@@ -278,6 +382,60 @@ impl ProjectStore {
         record.updated_at = timestamp();
         let json = serde_json::to_string_pretty(record)? + "\n";
         atomic_write(&self.state_path, &json)
+    }
+
+    fn identity_key_path(&self) -> PathBuf {
+        self.lock_path.with_extension("identity-key")
+    }
+
+    pub(crate) fn identity_key(&self) -> Result<Option<IdentityKey>> {
+        let path = self.identity_key_path();
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW | nix::libc::O_NOCTTY)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot open {}", path.display()));
+            }
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.mode() & 0o777 == 0o600
+                && meta.uid() == nix::unistd::geteuid().as_raw()
+                && meta.len() == 32,
+            "invalid private identity key {}",
+            path.display()
+        );
+        let mut key = IdentityKey::default();
+        (&file).read_exact(&mut key)?;
+        Ok(Some(key))
+    }
+
+    /// Call only while holding this store's project lock. Publish a complete key
+    /// atomically so read-only plans/status need not take a lock just to read it.
+    pub(crate) fn ensure_identity_key(&self) -> Result<IdentityKey> {
+        if let Some(key) = self.identity_key()? {
+            return Ok(key);
+        }
+        let mut key = IdentityKey::default();
+        File::open("/dev/urandom")?.read_exact(&mut key)?;
+        let path = self.identity_key_path();
+        let parent = path.parent().expect("key lives next to project lock");
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(&key)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&path)
+            .with_context(|| format!("cannot write {}", path.display()))?;
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+        Ok(key)
     }
 
     pub fn clear(&self) -> Result<()> {
@@ -417,6 +575,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hmac_sha256_matches_rfc_4231_case_1() {
+        let mut key = IdentityKey::default();
+        key[..20].fill(0x0b);
+        assert_eq!(
+            hex(&hmac_sha256(&key, &[b"Hi ", b"There"])),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+    }
+
+    #[test]
     fn lock_refuses_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("regular");
@@ -533,6 +701,8 @@ mod tests {
             container_name: "box".into(),
             backend: "podman".into(),
             applied_identity_digest: "d".into(),
+            applied_runtime_id: None,
+            applied_fields: None,
             applied_packages: vec!["git".into()],
             image: "img".into(),
             image_digest: None,

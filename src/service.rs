@@ -17,7 +17,7 @@ use crate::logging;
 use crate::paths;
 use crate::pkgmgr::{self, PackageManager};
 use crate::process::{Deadline, DeadlineExceeded, Output, TIMEOUT_EXIT_CODE};
-use crate::state::{self, ProjectLock, ProjectRecord, ProjectStore};
+use crate::state::{self, IdentityFields, ProjectLock, ProjectRecord, ProjectStore};
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVISION_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -68,6 +68,10 @@ pub struct Plan {
     pub actions: Vec<PlannedAction>,
     pub requires_force: bool,
     pub identity_digest: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub legacy_baseline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rebuild: Option<Rebuild>,
 }
 
 impl Plan {
@@ -77,20 +81,112 @@ impl Plan {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Rebuild {
+    pub reason: RebuildReason,
+    pub changed_fields: Vec<String>,
+    pub field_diff_scope: &'static str,
+    pub preserves: RebuildPreservation,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RebuildReason {
+    ConfigChanged,
+    LegacyIdentityChanged,
+    NoAppliedRecord,
+    RuntimeIdentityChanged,
+    AgentStartupPolicyOutdated,
+    FingerprintBaselineUnavailable,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RebuildPreservation {
+    pub home: bool,
+    pub bind_mount_sources: bool,
+    pub container_writable_layer: bool,
+}
+
+fn rebuild_reason(
+    manifest: &Manifest,
+    store: &ProjectStore,
+    record: &ProjectRecord,
+    id: &str,
+) -> Result<Option<(RebuildReason, Vec<String>)>> {
+    let Some(applied) = &record.applied_fields else {
+        return Ok(
+            (record.applied_identity_digest != state::identity_digest(manifest))
+                .then_some((RebuildReason::LegacyIdentityChanged, Vec::new())),
+        );
+    };
+    let unavailable = || Some((RebuildReason::FingerprintBaselineUnavailable, Vec::new()));
+    let Some(key) = store.identity_key()? else {
+        return Ok(unavailable());
+    };
+    let desired = IdentityFields::new(
+        manifest,
+        &home_for(manifest),
+        &mount_specs(manifest)?,
+        &key,
+        id,
+    );
+    let Some(changed) = desired.changed_since(applied) else {
+        return Ok(unavailable());
+    };
+    Ok((!changed.is_empty()).then_some((RebuildReason::ConfigChanged, changed)))
+}
+
+fn applied_baseline<'a>(
+    record: Option<&'a ProjectRecord>,
+    name: &str,
+    runtime_id: Option<&str>,
+) -> Option<&'a ProjectRecord> {
+    let runtime_id = runtime_id?;
+    record.filter(|record| {
+        record.container_name == name
+            && match record.applied_runtime_id.as_deref() {
+                Some(applied) => applied == runtime_id,
+                // Keep pre-ID reconciliation by name, but do not backfill an ID.
+                None => record.applied_fields.is_none(),
+            }
+    })
+}
+
+#[derive(Debug, Serialize)]
 pub struct Status {
     pub project_id: String,
     pub container: String,
     pub config_path: PathBuf,
     pub exists: bool,
     pub config_in_sync: bool,
+    pub runtime_state: RuntimeState,
+    pub config_state: SyncState,
+    pub package_state: SyncState,
     pub desired_packages: Vec<String>,
     pub applied_packages: Vec<String>,
     pub install: Vec<String>,
     pub remove: Vec<String>,
-    pub image: String,
-    pub image_digest: Option<String>,
+    pub desired_image: String,
+    pub live_image_digest: Option<String>,
     pub security_profile: Profile,
     pub expires_at: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeState {
+    Missing,
+    Stopped,
+    Running,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncState {
+    NotApplicable,
+    Unknown,
+    InSync,
+    Drifted,
+    LegacyMatch,
 }
 
 #[derive(Debug, Serialize)]
@@ -461,31 +557,64 @@ impl Service {
         {
             self.verify_agent_id(id, name, &store.project_id)?;
         }
-        Self::plan_manifest(manifest, &store, id.is_some())
+        self.plan_manifest(manifest, &store, id.as_deref())
     }
 
-    fn plan_manifest(manifest: &Manifest, store: &ProjectStore, exists: bool) -> Result<Plan> {
+    fn agent_start_policy_outdated(&self, manifest: &Manifest, id: &str) -> Result<bool> {
+        Ok(manifest.profile() == Profile::Agent
+            && self.backend.label(id, LABEL_PROFILE)?.as_deref() == Some(Profile::Agent.as_str())
+            && !self.backend.agent_start_policy_current(id)?)
+    }
+
+    fn plan_manifest(
+        &self,
+        manifest: &Manifest,
+        store: &ProjectStore,
+        id: Option<&str>,
+    ) -> Result<Plan> {
         let record = store.load()?;
+        let baseline = applied_baseline(record.as_ref(), &manifest.name, id);
+        let legacy_baseline = baseline.is_some_and(|r| r.applied_fields.is_none());
+        let rebuild = if let Some(id) = id {
+            let reason = if baseline.is_none() && record.is_some() {
+                Some((RebuildReason::RuntimeIdentityChanged, Vec::new()))
+            } else if self.agent_start_policy_outdated(manifest, id)? {
+                Some((RebuildReason::AgentStartupPolicyOutdated, Vec::new()))
+            } else if let Some(baseline) = baseline {
+                rebuild_reason(manifest, store, baseline, id)?
+            } else {
+                Some((RebuildReason::NoAppliedRecord, Vec::new()))
+            };
+            reason.map(|(reason, changed_fields)| Rebuild {
+                reason,
+                changed_fields,
+                field_diff_scope: "manifest_and_resolved_paths",
+                preserves: RebuildPreservation {
+                    home: true,
+                    bind_mount_sources: true,
+                    container_writable_layer: false,
+                },
+            })
+        } else {
+            None
+        };
         let identity = state::identity_digest(manifest);
         let mut actions = Vec::new();
-        let applied: &[String] = if !exists {
+        let applied: &[String] = if id.is_none() {
             actions.push(Action::Create {
                 image: manifest.image.clone(),
             });
             &[]
+        } else if rebuild.is_some() {
+            actions.push(Action::Recreate {
+                from: baseline.map(|r| r.applied_identity_digest.clone()),
+                to: identity.clone(),
+            });
+            &[]
         } else {
-            match &record {
-                Some(record) if record.applied_identity_digest == identity => {
-                    &record.applied_packages
-                }
-                _ => {
-                    actions.push(Action::Recreate {
-                        from: record.as_ref().map(|r| r.applied_identity_digest.clone()),
-                        to: identity.clone(),
-                    });
-                    &[]
-                }
-            }
+            &baseline
+                .expect("no rebuild requires a record")
+                .applied_packages
         };
         let (install, remove) = state::package_drift(&manifest.packages, applied);
         if !install.is_empty() {
@@ -516,6 +645,8 @@ impl Service {
             requires_force: actions.iter().any(|a| a.destructive),
             actions,
             identity_digest: identity,
+            legacy_baseline,
+            rebuild,
         })
     }
 
@@ -532,41 +663,72 @@ impl Service {
             None
         };
         let record = store.load()?;
-        let applied = record
-            .as_ref()
+        let id = self.backend.container_id(name)?;
+        if access == Access::AgentOnly
+            && let Some(id) = &id
+        {
+            self.verify_agent_id(id, name, &store.project_id)?;
+        }
+        let runtime_state = match &id {
+            None => RuntimeState::Missing,
+            Some(id) if self.backend.is_running(id)? => RuntimeState::Running,
+            Some(_) => RuntimeState::Stopped,
+        };
+        let baseline = applied_baseline(record.as_ref(), name, id.as_deref());
+        let package_baseline = baseline.filter(|r| r.applied_runtime_id.is_some());
+        let applied = package_baseline
             .map(|r| r.applied_packages.clone())
             .unwrap_or_default();
-        let (install, remove) = state::package_drift(&manifest.packages, &applied);
-        let id = if access == Access::AgentOnly {
-            let id = self.backend.container_id(name)?;
-            if let Some(id) = &id {
-                self.verify_agent_id(id, name, &store.project_id)?;
+        let (install, remove) = package_baseline
+            .map(|_| state::package_drift(&manifest.packages, &applied))
+            .unwrap_or_default();
+        let (config_state, package_state) = match (id.as_deref(), baseline) {
+            (None, _) => (SyncState::NotApplicable, SyncState::NotApplicable),
+            (Some(_), None) => (SyncState::Unknown, SyncState::Unknown),
+            (Some(id), Some(record)) => {
+                let config = if self.agent_start_policy_outdated(manifest, id)? {
+                    SyncState::Drifted
+                } else {
+                    match rebuild_reason(manifest, &store, record, id)? {
+                        Some((RebuildReason::FingerprintBaselineUnavailable, _)) => {
+                            SyncState::Unknown
+                        }
+                        Some(_) => SyncState::Drifted,
+                        None if record.applied_fields.is_none() => SyncState::LegacyMatch,
+                        None => SyncState::InSync,
+                    }
+                };
+                let packages = if package_baseline.is_none() {
+                    SyncState::Unknown
+                } else if install.is_empty() && remove.is_empty() {
+                    SyncState::InSync
+                } else {
+                    SyncState::Drifted
+                };
+                (config, packages)
             }
-            id
-        } else {
-            self.backend.container_exists(name)?.then(|| name.clone())
         };
-        let identity = state::identity_digest(manifest);
         Ok(Status {
             project_id: store.project_id,
             container: manifest.name.clone(),
             config_path: manifest.path.clone(),
             exists: id.is_some(),
-            config_in_sync: record
-                .as_ref()
-                .is_some_and(|r| r.applied_identity_digest == identity),
+            config_in_sync: matches!(config_state, SyncState::InSync),
+            runtime_state,
+            config_state,
+            package_state,
             desired_packages: manifest.packages.clone(),
             applied_packages: applied,
             install,
             remove,
-            image: manifest.image.clone(),
-            image_digest: if let Some(id) = &id {
+            desired_image: manifest.image.clone(),
+            live_image_digest: if let Some(id) = &id {
                 self.backend.image_digest(id)?
             } else {
                 None
             },
             security_profile: manifest.profile(),
-            expires_at: record.and_then(|r| r.expires_at),
+            expires_at: baseline.and_then(|r| r.expires_at),
         })
     }
 
@@ -706,7 +868,7 @@ impl Service {
             self.verify_access(id, &manifest.name, &store.project_id, access)?;
         }
         let missing = existing.is_none();
-        let plan = Self::plan_manifest(manifest, &store, !missing)?;
+        let plan = self.plan_manifest(manifest, &store, existing.as_deref())?;
         let recreate =
             plan.has(|a| matches!(a, Action::Recreate { .. })) || (options.recreate && !missing);
         let force = options.force || options.recreate;
@@ -746,17 +908,23 @@ impl Service {
         let backend = self.backend.as_ref();
         let name = manifest.name.as_str();
         let record = store.load()?;
-        let mut applied = record
-            .as_ref()
-            .map(|r| r.applied_packages.clone())
-            .unwrap_or_default();
+        let applied = if needs_create {
+            &[][..]
+        } else {
+            &record
+                .as_ref()
+                .context("applied record disappeared")?
+                .applied_packages
+        };
         let mut actions = Vec::new();
         let mut warnings = Vec::new();
         let home = home_for(manifest);
+        let mut applied_fields = record.as_ref().and_then(|r| r.applied_fields.clone());
 
         let id = if needs_create {
             let policy = create_policy(manifest, &store.project_id)?;
             policy.validate()?;
+            let key = store.ensure_identity_key()?;
             if let Some(id) = existing {
                 let backup = format!("{name}.backup-{}", &operation_id[..8]);
                 let was_running = backend.is_running(&id)?;
@@ -800,6 +968,13 @@ impl Service {
                 }
             };
             rollback.created = Some(id.clone());
+            applied_fields = Some(IdentityFields::new(
+                manifest,
+                &home,
+                &policy.mounts,
+                &key,
+                &id,
+            ));
             let access = if policy.is_agent() {
                 Access::AgentOnly
             } else {
@@ -812,13 +987,12 @@ impl Service {
             } else {
                 "create"
             });
-            applied.clear();
             id
         } else {
             existing.context("container disappeared during reconciliation")?
         };
 
-        if self.sync_packages(&id, manifest, &applied)? {
+        if self.sync_packages(&id, manifest, applied)? {
             actions.push("sync_packages");
         }
 
@@ -856,7 +1030,21 @@ impl Service {
             config_path: manifest.path.clone(),
             container_name: name.to_string(),
             backend: backend.name().to_string(),
-            applied_identity_digest: state::identity_digest(manifest),
+            applied_identity_digest: if needs_create {
+                state::identity_digest(manifest)
+            } else {
+                record
+                    .as_ref()
+                    .expect("reusing a baseline requires a record")
+                    .applied_identity_digest
+                    .clone()
+            },
+            applied_runtime_id: if needs_create {
+                Some(id.clone())
+            } else {
+                record.as_ref().and_then(|r| r.applied_runtime_id.clone())
+            },
+            applied_fields,
             applied_packages: manifest.packages.clone(),
             image: manifest.image.clone(),
             image_digest: backend.image_digest(&id)?,
@@ -1036,6 +1224,7 @@ impl Service {
         let added = merge_packages(&manifest, &installed)?;
         if !added.is_empty()
             && let Some(mut record) = store.load()?
+            && applied_baseline(Some(&record), name, Some(&id)).is_some()
         {
             record.applied_packages = sorted_unique(manifest.packages.iter().chain(&added));
             store.save(&mut record)?;
@@ -1344,6 +1533,7 @@ pub(crate) mod tests {
         fail_stop: bool,
         fail_after_rename: bool,
         fail_inspect: Option<String>,
+        stopped: bool,
     }
 
     impl FakeState {
@@ -1399,6 +1589,12 @@ pub(crate) mod tests {
             let mut labels = request.policy.labels.clone();
             labels.insert(LABEL_MANAGED.into(), "true".into());
             labels.insert(LABEL_PROFILE.into(), request.policy.profile.as_str().into());
+            if request.policy.is_agent() {
+                labels.insert(
+                    crate::engine::LABEL_AGENT_START_POLICY.into(),
+                    crate::engine::AGENT_START_POLICY.into(),
+                );
+            }
             state.containers.insert(request.name.into(), labels);
             state.next_id += 1;
             let id = format!("id-{}", state.next_id);
@@ -1492,7 +1688,7 @@ pub(crate) mod tests {
             Ok(Some("sha256:feed".into()))
         }
         fn is_running(&self, _: &str) -> Result<bool> {
-            Ok(true)
+            Ok(!self.0.borrow().stopped)
         }
     }
 
@@ -1548,6 +1744,336 @@ pub(crate) mod tests {
                 .unwrap()
                 .requires_force
         );
+    }
+
+    #[test]
+    fn rebuild_plan_explains_changed_fields_without_exposing_values() {
+        use serde_json::{json, to_value};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "dev.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nMetadata:\n  Labels: { private-label: old-label-value }\nRuntime:\n  Image: archlinux\n  Env: { PRIVATE_KEY_NAME: old-private-value }\n  Run: [old-raw-command]\n",
+        );
+        let (service, _) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let mut manifest = service.load(arg(&path)).unwrap();
+        manifest
+            .env
+            .insert("PRIVATE_KEY_NAME".into(), "new-private-value".into());
+        manifest.run = vec!["new-raw-command".into()];
+        manifest
+            .labels
+            .insert("private-label".into(), "private-label-value".into());
+        let plan = to_value(service.plan_loaded(&manifest, Access::Cli).unwrap()).unwrap();
+        assert_eq!(plan["requires_force"], true);
+        assert_eq!(plan["actions"][0]["kind"], "recreate");
+        assert_eq!(plan["rebuild"]["reason"], "config_changed");
+        assert_eq!(
+            plan["rebuild"]["changed_fields"],
+            json!(["env", "labels", "run"])
+        );
+        assert_eq!(
+            plan["rebuild"]["preserves"],
+            json!({"home": true, "bind_mount_sources": true, "container_writable_layer": false})
+        );
+        let record = to_value(ProjectStore::new(&path).load().unwrap().unwrap()).unwrap();
+        assert!(record["applied_fields"].is_object());
+        for text in [plan.to_string(), record.to_string()] {
+            for secret in [
+                "PRIVATE_KEY_NAME",
+                "private-value",
+                "raw-command",
+                "private-label",
+            ] {
+                assert!(!text.contains(secret), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn field_fingerprints_are_runtime_bound_and_unusable_without_the_local_key() {
+        use serde_json::{json, to_value};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "dev.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime:\n  Image: archlinux\n  Env: { PRIVATE: low-entropy-sentinel }\n",
+        );
+        let (service, _) = service();
+        let store = ProjectStore::new(&path);
+        let key_path = state::state_root()
+            .join("locks")
+            .join(format!("{}.identity-key", store.project_id));
+        assert!(!key_path.exists());
+        service.plan(arg(&path)).unwrap();
+        assert!(!key_path.exists());
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let first = to_value(store.load().unwrap().unwrap()).unwrap();
+        let mode = key_path.metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    recreate: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        let second = to_value(store.load().unwrap().unwrap()).unwrap();
+        let env = &first["applied_fields"]["env"];
+        assert!(env.is_string());
+        assert_ne!(
+            env,
+            &json!(state::sha256_hex(r#"{"PRIVATE":"low-entropy-sentinel"}"#))
+        );
+        assert_ne!(env, &second["applied_fields"]["env"]);
+
+        std::fs::remove_file(&key_path).unwrap();
+        let plan = to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(
+            plan["rebuild"]["reason"],
+            "fingerprint_baseline_unavailable"
+        );
+        assert_eq!(plan["rebuild"]["changed_fields"], json!([]));
+        let status = to_value(service.status(path.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "unknown");
+        assert!(!key_path.exists());
+    }
+
+    #[test]
+    fn plan_compares_resolved_mount_sources() {
+        let sandbox = Sandbox::new();
+        let first = sandbox.dir.path().join("first");
+        let second = sandbox.dir.path().join("second");
+        let link = sandbox.dir.path().join("link");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let path = sandbox.manifest(
+            "agent.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime:\n  Image: alpine\nWorkspace:\n  Mounts: [{ Source: link, Target: /work }]\n",
+        );
+        let (service, _) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        assert!(service.plan(arg(&path)).unwrap().actions.is_empty());
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&second, &link).unwrap();
+        let plan = service.plan(arg(&path)).unwrap();
+        assert_eq!(plan.rebuild.unwrap().changed_fields, ["mounts"]);
+    }
+
+    #[test]
+    fn legacy_plan_keeps_the_old_digest_baseline_until_a_rebuild() {
+        use serde_json::{json, to_value};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, _) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let store = ProjectStore::new(&path);
+        let mut legacy = store.load().unwrap().unwrap();
+        legacy.applied_identity_digest = state::identity_digest(&service.load(arg(&path)).unwrap());
+        legacy.applied_fields = None;
+        legacy.applied_runtime_id = None;
+        store.save(&mut legacy).unwrap();
+
+        let plan = to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(plan["actions"], json!([]));
+        assert_eq!(plan["legacy_baseline"], true);
+        assert_eq!(plan["identity_digest"], legacy.applied_identity_digest);
+        let status = to_value(service.status(path.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "legacy_match");
+        assert_eq!(status["config_in_sync"], false);
+        assert_eq!(status["package_state"], "unknown");
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        assert!(store.load().unwrap().unwrap().applied_fields.is_none());
+
+        std::fs::write(path.as_path(), "Image: ubuntu\n").unwrap();
+        let plan = to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(plan["rebuild"]["reason"], "legacy_identity_changed");
+        assert_eq!(plan["rebuild"]["changed_fields"], json!([]));
+        assert_eq!(
+            plan["actions"][0]["details"]["from"],
+            legacy.applied_identity_digest
+        );
+        assert_eq!(plan["actions"][0]["details"]["to"], plan["identity_digest"]);
+        service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    force: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(store.load().unwrap().unwrap().applied_fields.is_some());
+    }
+
+    #[test]
+    fn legacy_agent_startup_policy_requires_rebuild_even_with_matching_digest() {
+        use serde_json::{json, to_value};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "agent.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime:\n  Image: archlinux\n",
+        );
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let store = ProjectStore::new(&path);
+        let mut legacy = store.load().unwrap().unwrap();
+        legacy.applied_fields = None;
+        legacy.applied_runtime_id = None;
+        store.save(&mut legacy).unwrap();
+        fake.borrow_mut()
+            .containers
+            .get_mut("agent")
+            .unwrap()
+            .remove(crate::engine::LABEL_AGENT_START_POLICY);
+
+        let plan = to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(plan["rebuild"]["reason"], "agent_startup_policy_outdated");
+        assert_eq!(plan["rebuild"]["changed_fields"], json!([]));
+        assert_eq!(plan["requires_force"], true);
+        let status = to_value(service.status(path.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "drifted");
+        assert!(
+            service
+                .ensure(arg(&path), EnsureOptions::default())
+                .unwrap_err()
+                .to_string()
+                .contains("--force")
+        );
+        service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    force: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        assert!(service.plan(arg(&path)).unwrap().actions.is_empty());
+    }
+
+    #[test]
+    fn export_does_not_update_another_runtimes_package_baseline() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\nPackages: [git]\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().ids.clear();
+        fake.borrow_mut().installed = "vim\n".into();
+        assert_eq!(service.export(path.to_str().unwrap()).unwrap(), ["vim"]);
+        let record = ProjectStore::new(&path).load().unwrap().unwrap();
+        assert_eq!(record.applied_packages, ["git"]);
+    }
+
+    #[test]
+    fn replacement_runtime_has_no_applied_baseline() {
+        use serde_json::{json, to_value};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\nPackages: [git]\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().ids.clear(); // Same name and ownership, different runtime ID.
+
+        let status = to_value(service.status(path.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "unknown");
+        assert_eq!(status["package_state"], "unknown");
+        assert_eq!(status["applied_packages"], json!([]));
+        assert_eq!(status["install"], json!([]));
+        assert_eq!(status["remove"], json!([]));
+        let plan = to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(plan["rebuild"]["reason"], "runtime_identity_changed");
+        assert_eq!(plan["actions"][0]["details"]["from"], json!(null));
+        assert_eq!(plan["actions"][1]["details"]["packages"], json!(["git"]));
+        assert!(
+            service
+                .ensure(arg(&path), EnsureOptions::default())
+                .is_err()
+        );
+        service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    force: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        let record = to_value(ProjectStore::new(&path).load().unwrap().unwrap()).unwrap();
+        assert_eq!(record["applied_runtime_id"], "id-2");
+        assert_eq!(
+            record["applied_identity_digest"],
+            state::identity_digest(&service.load(arg(&path)).unwrap())
+        );
+        let status = to_value(service.status(path.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "in_sync");
+        assert_eq!(status["package_state"], "in_sync");
+        assert_eq!(
+            status["desired_image"],
+            "docker.io/library/archlinux:latest"
+        );
+        assert_eq!(status["live_image_digest"], "sha256:feed");
+    }
+
+    #[test]
+    fn status_reports_runtime_config_and_package_state_independently() {
+        use serde_json::{json, to_value};
+
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\nPackages: [git]\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let status = || to_value(service.status(path.to_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(status()["runtime_state"], "running");
+
+        fake.borrow_mut().stopped = true;
+        std::fs::write(&path, "Image: archlinux\nPackages: [curl]\n").unwrap();
+        let stopped = status();
+        assert_eq!(stopped["runtime_state"], "stopped");
+        assert_eq!(stopped["config_state"], "in_sync");
+        assert_eq!(stopped["package_state"], "drifted");
+        assert_eq!(stopped["install"], json!(["curl"]));
+        assert_eq!(stopped["remove"], json!(["git"]));
+
+        std::fs::write(&path, "Image: ubuntu\nPackages: [git]\n").unwrap();
+        let drifted = status();
+        assert_eq!(drifted["config_state"], "drifted");
+        assert_eq!(drifted["package_state"], "in_sync");
+
+        fake.borrow_mut().containers.clear();
+        std::fs::write(&path, "Image: archlinux\nPackages: [git]\n").unwrap();
+        let missing = status();
+        assert_eq!(missing["runtime_state"], "missing");
+        assert_eq!(missing["config_state"], "not_applicable");
+        assert_eq!(missing["package_state"], "not_applicable");
+        assert_eq!(missing["exists"], false);
+        assert_eq!(missing["config_in_sync"], false);
+        assert_eq!(missing["applied_packages"], json!([]));
+        assert_eq!(missing["install"], json!([]));
     }
 
     #[test]
