@@ -1,0 +1,33 @@
+# A trusted DevBox with the old host-access defaults.
+# Copy this file to your project root, then run:
+#   zaribox create devbox.yaml
+#   zaribox enter devbox.yaml
+# If you already have a box named devbox, choose a new Name to keep both.
+
+Name: devbox
+Image: archlinux
+
+# The host home is writable at its usual path. The box keeps its own $HOME.
+HomeMount: true
+# Share local display and sound sockets, not the entire desktop session.
+Graphics: true
+Audio: true
+
+Workspace:
+  Mounts:
+    - Source: .
+      Target: /workspace
+      Options: [nodev, nosuid]
+Runtime:
+  Workdir: /workspace
+Security:
+  # The box shares the host network. A dev server bound to 127.0.0.1
+  # is reachable in your host browser without publishing a port.
+  Network: host
+
+Packages:
+  - base-devel
+  - git
+  - neovim
+  - nodejs
+  - pnpm
