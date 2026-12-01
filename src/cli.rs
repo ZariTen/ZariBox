@@ -381,6 +381,9 @@ fn render_plan(plan: &Plan) -> String {
                         RebuildReason::AgentStartupPolicyOutdated => {
                             "AgentBox startup policy is outdated".into()
                         }
+                        RebuildReason::DesktopSessionPolicyOutdated => {
+                            "DevBox session policy is outdated".into()
+                        }
                         RebuildReason::FingerprintBaselineUnavailable => {
                             "local configuration fingerprint baseline unavailable".into()
                         }

@@ -8,22 +8,28 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Display;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
+use std::io::{Read, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::config::{Network, Profile, Resources, StringMap};
+use crate::config::{DesktopSession, Network, Profile, Resources, StringMap};
 use crate::paths;
 use crate::process::{self, Output, RunOptions};
 
 pub const X11_SOCKET_DIR: &str = "/tmp/.X11-unix";
 const RUNTIME_DIR_ROOT: &str = "/run/user";
-const HOST_DEVICES: &[&str] = &["/dev/dri", "/dev/kfd"];
 const CREATE_MAX_OUTPUT: usize = 1024 * 1024;
-const CONTAINER_XAUTHORITY: &str = "/tmp/.container_xauth";
+const CONTAINER_XAUTHORITY: &str = "/run/zaribox/xauthority";
+const CONTAINER_WAYLAND: &str = "/run/zaribox/wayland";
+const CONTAINER_PULSE: &str = "/run/zaribox/pulse";
+const XAUTH_MAX_BYTES: u64 = 1024 * 1024;
+const XAUTH_LOCAL: u16 = 256;
+const XAUTH_WILD: u16 = 65535;
+const XAUTH_MIT: &[u8] = b"MIT-MAGIC-COOKIE-1";
 
 pub const LABEL_MANAGED: &str = "io.zaribox.managed";
 pub const LABEL_HOME: &str = "io.zaribox.home";
@@ -31,12 +37,45 @@ pub const LABEL_PROFILE: &str = "io.zaribox.security-profile";
 pub const LABEL_PROJECT: &str = "io.zaribox.project-id";
 pub(crate) const LABEL_AGENT_START_POLICY: &str = "io.zaribox.agent-start-policy";
 pub(crate) const AGENT_START_POLICY: &str = "keep-id-user-env-v1";
+pub(crate) const LABEL_DESKTOP_SESSION: &str = "io.zaribox.desktop-session";
 const RESERVED_LABELS: &[&str] = &[
     LABEL_MANAGED,
     LABEL_HOME,
     LABEL_PROFILE,
     LABEL_AGENT_START_POLICY,
+    LABEL_DESKTOP_SESSION,
 ];
+
+impl DesktopSession {
+    pub(crate) fn runtime_label(self) -> &'static str {
+        match (self.graphics, self.audio) {
+            (false, false) => "sockets-v1:off",
+            (true, false) => "sockets-v1:graphics",
+            (false, true) => "sockets-v1:audio",
+            (true, true) => "sockets-v1:graphics,audio",
+        }
+    }
+
+    fn from_runtime_label(label: &str) -> Option<Self> {
+        [
+            Self::default(),
+            Self {
+                graphics: true,
+                audio: false,
+            },
+            Self {
+                graphics: false,
+                audio: true,
+            },
+            Self {
+                graphics: true,
+                audio: true,
+            },
+        ]
+        .into_iter()
+        .find(|session| session.runtime_label() == label)
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Environment abstraction
@@ -141,7 +180,6 @@ pub struct ExecCommand<'a> {
     pub user_args: Vec<String>,
     pub workdir: Option<&'a str>,
     pub env: Option<&'a StringMap>,
-    pub graphics_env: Vec<String>,
     pub interactive: bool,
 }
 
@@ -162,7 +200,6 @@ impl ExecCommand<'_> {
         if let Some(env) = self.env {
             args.extend(env_args(env));
         }
-        args.extend_from_slice(&self.graphics_env);
         args.push(s(self.name));
         args.extend_from_slice(self.command);
         Ok(args)
@@ -262,197 +299,307 @@ chmod 0440 /etc/sudoers.d/90-zaribox-user
 // ---------------------------------------------------------------------------
 // Graphics / desktop session integration
 
-/// Host locations consulted for display, audio, and D-Bus forwarding.
-pub struct GraphicsHost<'a> {
-    pub env: &'a dyn Env,
-    pub x11_dir: &'a Path,
-    pub uid: u32,
+/// Resolve only the host endpoints selected at container creation.
+struct SessionHost<'a> {
+    env: &'a dyn Env,
+    x11_dir: &'a Path,
+    uid: u32,
 }
 
-impl GraphicsHost<'_> {
-    fn runtime_directory(&self) -> Option<PathBuf> {
-        let dir = match self.env.var_nonempty("XDG_RUNTIME_DIR") {
-            Some(configured) => paths::expand(configured.trim()),
+fn decimal(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Xauthority stores a big-endian family followed by four counted byte strings.
+fn display_cookie(mut entries: &[u8], number: &[u8], hostname: &[u8]) -> Option<Vec<u8>> {
+    fn field<'a>(input: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len, rest) = input.split_first_chunk::<2>()?;
+        let (value, rest) = rest.split_at_checked(u16::from_be_bytes(*len).into())?;
+        *input = rest;
+        Some(value)
+    }
+
+    let mut selected = None;
+    while !entries.is_empty() {
+        let (family, rest) = entries.split_first_chunk::<2>()?;
+        entries = rest;
+        let address = field(&mut entries)?;
+        let display = field(&mut entries)?;
+        let protocol = field(&mut entries)?;
+        let data = field(&mut entries)?;
+        if selected.is_none()
+            && display == number
+            && protocol == XAUTH_MIT
+            && data.len() == 16
+            && match u16::from_be_bytes(*family) {
+                XAUTH_LOCAL => !hostname.is_empty() && address == hostname,
+                XAUTH_WILD => true,
+                _ => false,
+            }
+        {
+            // The container's hostname differs from the host's. Only rewrite
+            // the selected display's cookie, retaining its exact number.
+            let mut record = XAUTH_WILD.to_be_bytes().to_vec();
+            for part in [&[][..], display, protocol, data] {
+                record.extend((part.len() as u16).to_be_bytes());
+                record.extend(part);
+            }
+            selected = Some(record);
+        }
+    }
+    selected
+}
+
+impl SessionHost<'_> {
+    fn runtime_directory(&self) -> PathBuf {
+        match self.env.var_nonempty("XDG_RUNTIME_DIR") {
+            Some(configured) => PathBuf::from(configured.trim()),
             None => Path::new(RUNTIME_DIR_ROOT).join(self.uid.to_string()),
-        };
-        dir.is_dir().then_some(dir)
+        }
     }
 
     fn only_socket(dir: &Path, matches: impl Fn(&str) -> bool) -> Option<PathBuf> {
-        let sockets: Vec<PathBuf> = paths::list_dir(dir, matches)
+        let mut sockets = paths::list_dir(dir, matches)
             .into_iter()
-            .filter(|p| paths::is_socket(p))
-            .collect();
-        match <[PathBuf; 1]>::try_from(sockets) {
-            Ok([only]) => Some(only),
-            Err(_) => None,
-        }
+            .filter(|p| paths::is_socket(p));
+        let first = sockets.next()?;
+        sockets.next().is_none().then_some(first)
     }
 
-    fn display(&self) -> Option<String> {
-        if let Some(display) = self.env.var_nonempty("DISPLAY") {
-            return Some(display.trim().to_string());
+    fn x11(&self) -> Option<(String, PathBuf, String)> {
+        let suffix = if let Some(display) = self.env.var_nonempty("DISPLAY") {
+            let display = display.trim();
+            display
+                .strip_prefix(':')
+                .or_else(|| display.strip_prefix("unix:"))
+                .or_else(|| display.strip_prefix("unix/:"))?
+                .to_owned()
+        } else {
+            let socket = Self::only_socket(self.x11_dir, |name| {
+                name.strip_prefix('X').is_some_and(decimal)
+            })?;
+            socket.file_name()?.to_str()?.strip_prefix('X')?.to_owned()
+        };
+        let (display, screen) = suffix.split_once('.').unwrap_or((&suffix, "0"));
+        if !decimal(display) || !decimal(screen) {
+            return None;
         }
-        let socket = Self::only_socket(self.x11_dir, |name| {
-            name.strip_prefix('X')
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-        })?;
-        Some(format!(":{}", &socket.file_name()?.to_string_lossy()[1..]))
+        // X11 clients normalize numeric display identifiers when connecting.
+        let display = display.parse::<u32>().ok()?;
+        let file = format!("X{display}");
+        let socket = self.x11_dir.join(&file);
+        let display = if suffix.contains('.') {
+            format!(":{display}.{screen}")
+        } else {
+            format!(":{display}")
+        };
+        self.direct_socket(&self.runtime_directory(), &socket)
+            .then_some((display, socket, file))
     }
 
-    fn wayland_display(&self, runtime_dir: Option<&Path>) -> Option<String> {
+    // Never resolve a socket alias into a mount. Reject hard links and, as an
+    // extra check, any inode also reachable through a known bus path.
+    fn direct_socket(&self, runtime: &Path, socket: &Path) -> bool {
+        let Ok(metadata) = socket.symlink_metadata() else {
+            return false;
+        };
+        if !metadata.file_type().is_socket()
+            || metadata.nlink() != 1
+            || !socket
+                .canonicalize()
+                .is_ok_and(|path| path.as_os_str() == socket.as_os_str())
+        {
+            return false;
+        }
+        let same_socket = |path: &Path| {
+            path.metadata().is_ok_and(|bus| {
+                bus.file_type().is_socket()
+                    && bus.dev() == metadata.dev()
+                    && bus.ino() == metadata.ino()
+            })
+        };
+        if runtime.is_absolute() && same_socket(&runtime.join("bus")) {
+            return false;
+        }
+        !self
+            .env
+            .var_nonempty("DBUS_SESSION_BUS_ADDRESS")
+            .is_some_and(|addresses| {
+                addresses
+                    .split(';')
+                    .filter_map(|address| address.strip_prefix("unix:"))
+                    .flat_map(|address| address.split(','))
+                    .filter_map(|option| option.strip_prefix("path="))
+                    .any(|path| {
+                        // D-Bus encodes bytes as %xx, including separators inside a path.
+                        fn decode(path: &str) -> Option<Vec<u8>> {
+                            let mut input = path.bytes();
+                            let mut bytes = Vec::new();
+                            while let Some(byte) = input.next() {
+                                bytes.push(if byte == b'%' {
+                                    let hi = (input.next()? as char).to_digit(16)?;
+                                    let lo = (input.next()? as char).to_digit(16)?;
+                                    (hi * 16 + lo) as u8
+                                } else {
+                                    byte
+                                });
+                            }
+                            Some(bytes)
+                        }
+                        decode(path).is_some_and(|bytes| {
+                            let path = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+                            path.is_absolute() && same_socket(path)
+                        })
+                    })
+            })
+    }
+
+    fn wayland(&self, runtime: &Path) -> Option<PathBuf> {
+        let conventional = |name: &str| name.strip_prefix("wayland-").is_some_and(decimal);
         if let Some(configured) = self.env.var_nonempty("WAYLAND_DISPLAY") {
-            let configured = configured.trim().to_string();
-            let socket = paths::expand(&configured);
-            let socket = if socket.is_absolute() {
-                socket
-            } else {
-                runtime_dir?.join(socket)
-            };
-            return paths::is_socket(socket).then_some(configured);
+            let path = Path::new(configured.trim());
+            let name = path.file_name()?.to_str()?;
+            let socket = runtime.join(name);
+            if !conventional(name)
+                || (path.as_os_str() != name && path.as_os_str() != socket.as_os_str())
+            {
+                return None;
+            }
+            return self.direct_socket(runtime, &socket).then_some(socket);
         }
-        let socket = Self::only_socket(runtime_dir?, |name| name.starts_with("wayland-"))?;
-        Some(socket.file_name()?.to_string_lossy().into_owned())
+        let mut sockets = paths::list_dir(runtime, conventional)
+            .into_iter()
+            .filter(|path| self.direct_socket(runtime, path));
+        let first = sockets.next()?;
+        sockets.next().is_none().then_some(first)
     }
 
-    fn config_dir(&self) -> PathBuf {
-        match self.env.var_nonempty("XDG_CONFIG_HOME") {
-            Some(dir) => PathBuf::from(dir),
-            None => self
-                .env
-                .var_nonempty("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(paths::home_dir)
-                .join(".config"),
+    fn pulse(&self, runtime: &Path) -> Option<PathBuf> {
+        let socket = runtime.join("pulse/native");
+        if let Some(server) = self.env.var_nonempty("PULSE_SERVER")
+            && Path::new(server.trim().strip_prefix("unix:")?).as_os_str() != socket.as_os_str()
+        {
+            return None;
         }
+        self.direct_socket(runtime, &socket).then_some(socket)
     }
 
-    pub fn host_xauthority(&self) -> Option<PathBuf> {
+    fn xauthority(&self) -> Option<PathBuf> {
         let path = match self.env.var_nonempty("XAUTHORITY") {
-            Some(path) => paths::expand(&path),
+            Some(path) => PathBuf::from(path),
             None => PathBuf::from(self.env.var_nonempty("HOME")?).join(".Xauthority"),
         };
         path.is_file().then_some(path)
     }
 
-    /// Per-container copy of the X authority cookie, mounted read-only.
-    pub fn xauthority_path(&self, name: &str) -> PathBuf {
-        self.config_dir().join("zaribox").join(name).join("xauth")
+    fn bind(args: &mut Vec<String>, source: &Path, target: &str) -> Result<()> {
+        let source = source
+            .to_str()
+            .context("desktop session endpoint is not UTF-8")?;
+        ensure!(
+            !source.contains(':'),
+            "desktop session endpoint contains ':'"
+        );
+        // Do not relabel host desktop services, even when workspace relabeling is enabled.
+        args.extend(volume_args(source, target, "ro,nodev,nosuid,noexec"));
+        Ok(())
     }
 
-    fn copy_xauthority(source: &Path, target: &Path) -> Result<()> {
-        (|| -> std::io::Result<()> {
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            std::fs::write(target, std::fs::read(source)?)?;
-            std::fs::set_permissions(target, std::fs::Permissions::from_mode(0o600))
-        })()
-        .with_context(|| format!("cannot copy Xauthority file {}", source.display()))
-    }
-
-    pub fn persist_xauthority(&self, name: &str) -> Result<Option<PathBuf>> {
-        let Some(source) = self.host_xauthority() else {
+    fn xauthority_snapshot(
+        &self,
+        runtime: &Path,
+        number: &str,
+    ) -> Result<Option<tempfile::TempDir>> {
+        let Some(source) = self.xauthority() else {
             return Ok(None);
         };
-        let target = self.xauthority_path(name);
-        Self::copy_xauthority(&source, &target)?;
-        Ok(Some(target))
-    }
-
-    /// Refresh a persisted cookie so a new X session keeps working.
-    pub fn refresh_xauthority(&self, name: &str) -> Result<()> {
-        let target = self.xauthority_path(name);
-        match self.host_xauthority() {
-            Some(source)
-                if target.is_file() && paths::canonical(&source) != paths::canonical(&target) =>
-            {
-                Self::copy_xauthority(&source, &target)
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Display environment forwarded to `podman exec`.
-    pub fn exec_env(&self) -> Vec<String> {
-        let runtime_dir = self.runtime_directory();
-        let display = self.display().unwrap_or_default();
-        let wayland = self
-            .wayland_display(runtime_dir.as_deref())
-            .unwrap_or_default();
-        let session = self
+        let mut bytes = Vec::new();
+        std::fs::File::open(&source)
+            .and_then(|file| file.take(XAUTH_MAX_BYTES + 1).read_to_end(&mut bytes))
+            .with_context(|| format!("cannot read Xauthority file {}", source.display()))?;
+        ensure!(
+            bytes.len() as u64 <= XAUTH_MAX_BYTES,
+            "Xauthority file is too large"
+        );
+        let hostname = self
             .env
-            .var_nonempty("XDG_SESSION_TYPE")
-            .map(|t| t.trim().to_string())
-            .unwrap_or_else(|| {
-                if !wayland.is_empty() {
-                    s("wayland")
-                } else if !display.is_empty() {
-                    s("x11")
-                } else {
-                    String::new()
-                }
-            });
-        let mut args = env_args(&StringMap::from([
-            (s("DISPLAY"), display),
-            (s("WAYLAND_DISPLAY"), wayland),
-            (s("XDG_SESSION_TYPE"), session),
-        ]));
-        if let Some(dir) = runtime_dir {
-            args.extend([s("--env"), format!("XDG_RUNTIME_DIR={}", dir.display())]);
-        }
-        args
+            .var_nonempty("XAUTHLOCALHOSTNAME")
+            .map(String::into_bytes)
+            .or_else(|| {
+                std::fs::read("/proc/sys/kernel/hostname")
+                    .ok()
+                    .map(|mut bytes| {
+                        if bytes.last() == Some(&b'\n') {
+                            bytes.pop();
+                        }
+                        bytes
+                    })
+            })
+            .unwrap_or_default();
+        let Some(record) = display_cookie(&bytes, number.as_bytes(), &hostname) else {
+            return Ok(None);
+        };
+        ensure!(
+            runtime
+                .canonicalize()
+                .is_ok_and(|path| path.as_os_str() == runtime.as_os_str())
+                && runtime.metadata().is_ok_and(|meta| meta.is_dir()
+                    && meta.uid() == nix::unistd::getuid().as_raw()
+                    && meta.mode() & 0o777 == 0o700),
+            "a canonical, private runtime directory is required for the X11 credential snapshot"
+        );
+        let snapshot = tempfile::Builder::new()
+            .prefix("zaribox-xauth-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(runtime)
+            .context("cannot create private X11 credential directory")?;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(snapshot.path().join("xauthority"))
+            .context("cannot create X11 credential snapshot")?;
+        file.write_all(&record)
+            .context("cannot write X11 credential snapshot")?;
+        Ok(Some(snapshot))
     }
 
-    /// Graphics, audio, and session flags for `podman create`.
-    pub fn create_args(&self, name: &str) -> Result<Vec<String>> {
+    fn create_args(
+        &self,
+        session: DesktopSession,
+        snapshot: &mut Option<tempfile::TempDir>,
+    ) -> Result<Vec<String>> {
         let mut args = Vec::new();
-        let rw_rslave = mount_options(self.env, "rw,rslave");
-        let ro_rslave = mount_options(self.env, "ro,rslave");
-        if self.display().is_some() {
-            if self.x11_dir.is_dir() {
-                let dir = self.x11_dir.display();
-                args.extend(volume_args(&dir, &dir, &ro_rslave));
-            }
-            if let Some(xauth) = self.persist_xauthority(name)? {
-                args.extend([s("--env"), format!("XAUTHORITY={CONTAINER_XAUTHORITY}")]);
-                args.extend(volume_args(
-                    xauth.display(),
-                    CONTAINER_XAUTHORITY,
-                    &mount_options(self.env, "ro"),
-                ));
-            }
-        }
-        if let Some(runtime_dir) = self.runtime_directory() {
-            let dir = runtime_dir.display();
-            args.extend([s("--env"), format!("XDG_RUNTIME_DIR={dir}")]);
-            args.extend(volume_args(&dir, &dir, &rw_rslave));
-            let bus = runtime_dir.join("bus");
-            if paths::is_socket(&bus) {
-                args.extend([
-                    s("--env"),
-                    format!("DBUS_SESSION_BUS_ADDRESS=unix:path={}", bus.display()),
-                ]);
-            } else if let Some(address) = self.env.var_nonempty("DBUS_SESSION_BUS_ADDRESS") {
-                args.extend([s("--env"), format!("DBUS_SESSION_BUS_ADDRESS={address}")]);
-            }
-            let pulse = runtime_dir.join("pulse");
-            if pulse.is_dir() {
-                let pulse_dir = pulse.display();
-                args.extend(volume_args(&pulse_dir, &pulse_dir, &rw_rslave));
-                if let Some(server) = self.env.var_nonempty("PULSE_SERVER") {
-                    args.extend([s("--env"), format!("PULSE_SERVER={server}")]);
-                } else if paths::is_socket(pulse.join("native")) {
-                    args.extend([s("--env"), format!("PULSE_SERVER=unix:{pulse_dir}/native")]);
+        let mut env = StringMap::new();
+        let runtime = self.runtime_directory();
+        if session.graphics {
+            if let Some((display, socket, file)) = self.x11() {
+                Self::bind(&mut args, &socket, &format!("{X11_SOCKET_DIR}/{file}"))?;
+                *snapshot = self.xauthority_snapshot(&runtime, &file[1..])?;
+                env.insert(s("DISPLAY"), display);
+                env.insert(s("XDG_SESSION_TYPE"), s("x11"));
+                if let Some(snapshot) = snapshot {
+                    Self::bind(
+                        &mut args,
+                        &snapshot.path().join("xauthority"),
+                        CONTAINER_XAUTHORITY,
+                    )?;
+                    env.insert(s("XAUTHORITY"), s(CONTAINER_XAUTHORITY));
                 }
             }
+            if let Some(socket) = self.wayland(&runtime) {
+                Self::bind(&mut args, &socket, CONTAINER_WAYLAND)?;
+                env.insert(s("WAYLAND_DISPLAY"), s(CONTAINER_WAYLAND));
+                env.insert(s("XDG_SESSION_TYPE"), s("wayland"));
+            }
         }
-        for device in HOST_DEVICES.iter().filter(|d| Path::new(d).exists()) {
-            args.extend([s("--device"), s(*device)]);
+        if session.audio
+            && let Some(socket) = self.pulse(&runtime)
+        {
+            Self::bind(&mut args, &socket, CONTAINER_PULSE)?;
+            env.insert(s("PULSE_SERVER"), format!("unix:{CONTAINER_PULSE}"));
         }
-        if Path::new("/etc/localtime").exists() {
-            args.extend(volume_args("/etc/localtime", "/etc/localtime", "ro"));
-        }
+        args.extend(env_args(&env));
         Ok(args)
     }
 }
@@ -471,6 +618,7 @@ pub struct MountSpec {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CreatePolicy {
     pub profile: Profile,
+    pub desktop_session: DesktopSession,
     pub network: Network,
     pub mounts: Vec<MountSpec>,
     pub workdir: Option<String>,
@@ -486,6 +634,7 @@ impl Default for CreatePolicy {
     fn default() -> Self {
         Self {
             profile: Profile::Default,
+            desktop_session: DesktopSession::default(),
             network: Network::Host,
             mounts: Vec::new(),
             workdir: None,
@@ -513,6 +662,10 @@ impl CreatePolicy {
             bail!("ExtraFlags cannot override managed create option: {flag}");
         }
         if self.is_agent() {
+            ensure!(
+                self.desktop_session == DesktopSession::default(),
+                "desktop integration is not allowed in agent mode"
+            );
             ensure!(
                 self.extra_flags.is_empty(),
                 "extra flags are not allowed with the agent security profile"
@@ -555,7 +708,7 @@ pub fn build_create_command(
     request: &CreateRequest<'_>,
     host: &CreateHost<'_>,
     cidfile: &str,
-    graphics: impl FnOnce() -> Result<Vec<String>>,
+    session_args: impl FnOnce() -> Result<Vec<String>>,
 ) -> Result<Vec<String>> {
     let CreateRequest {
         name,
@@ -657,7 +810,17 @@ pub fn build_create_command(
         args.extend([s("--env"), format!("TERM={term}")]);
     }
     if !agent {
-        args.extend(graphics()?);
+        args.extend([
+            s("--label"),
+            format!(
+                "{LABEL_DESKTOP_SESSION}={}",
+                policy.desktop_session.runtime_label()
+            ),
+        ]);
+        args.extend(session_args()?);
+        if Path::new("/etc/localtime").exists() {
+            args.extend(volume_args("/etc/localtime", "/etc/localtime", "ro"));
+        }
     }
     args.extend(policy.extra_flags.iter().cloned());
     args.extend([s(image), s("sleep"), s("infinity")]);
@@ -673,6 +836,8 @@ pub struct ExecOptions {
     pub as_user: bool,
     /// Fail on a non-zero exit status.
     pub check: bool,
+    /// Execute without starting or provisioning the container.
+    pub running_only: bool,
     pub timeout: Option<Duration>,
     pub max_output: Option<usize>,
     /// Known profile; looked up from container labels when `None`.
@@ -744,6 +909,12 @@ pub trait Backend {
     fn label(&self, name: &str, key: &str) -> Result<Option<String>>;
     fn agent_start_policy_current(&self, id: &str) -> Result<bool> {
         Ok(self.label(id, LABEL_AGENT_START_POLICY)?.as_deref() == Some(AGENT_START_POLICY))
+    }
+    fn desktop_session(&self, id: &str) -> Result<Option<DesktopSession>> {
+        Ok(self
+            .label(id, LABEL_DESKTOP_SESSION)?
+            .as_deref()
+            .and_then(DesktopSession::from_runtime_label))
     }
     fn image_digest(&self, name: &str) -> Result<Option<String>>;
     fn is_running(&self, name: &str) -> Result<bool>;
@@ -868,8 +1039,8 @@ impl PodmanBackend {
         HostUser::current(self.env.as_ref())
     }
 
-    fn graphics(&self) -> GraphicsHost<'_> {
-        GraphicsHost {
+    fn session_host(&self) -> SessionHost<'_> {
+        SessionHost {
             env: self.env.as_ref(),
             x11_dir: &self.x11_dir,
             uid: self.user().uid,
@@ -1009,7 +1180,7 @@ impl PodmanBackend {
         Ok(agent)
     }
 
-    /// Start the container (refreshing X credentials) and ensure a machine id.
+    /// Start a container with current runtime policy and ensure a desktop machine id.
     pub fn start_with(&self, name: &str, agent: Option<bool>) -> Result<()> {
         if self.is_agent(name, agent)? {
             self.check_agent_host()?;
@@ -1021,16 +1192,10 @@ impl PodmanBackend {
             );
             return self.lifecycle("start", &[], name);
         }
-        // Graphics files are keyed by runtime name, not the ID used for Podman mutations.
-        let runtime_name = if full_id(name) {
-            self.inspect(name, "{{.Name}}")?
-                .context("Podman did not return the container name")?
-                .trim_start_matches('/')
-                .to_owned()
-        } else {
-            name.to_owned()
-        };
-        self.graphics().refresh_xauthority(&runtime_name)?;
+        ensure!(
+            self.desktop_session(name)?.is_some(),
+            "DevBox session policy is outdated; rebuild with 'zaribox create --recreate'"
+        );
         self.lifecycle("start", &[], name)?;
         let output = self.root_shell(name, MACHINE_ID_SETUP)?;
         check(&output, &format!("initializing the machine id in '{name}'"))
@@ -1128,8 +1293,10 @@ impl Backend for PodmanBackend {
         let cidfile_arg = cidfile
             .to_str()
             .context("Podman CID file path is not UTF-8")?;
+        let mut snapshot = None;
         let args = build_create_command(&request, &host, cidfile_arg, || {
-            self.graphics().create_args(request.name)
+            self.session_host()
+                .create_args(request.policy.desktop_session, &mut snapshot)
         })?;
         let timeout = request.policy.timeout;
         let options = RunOptions {
@@ -1142,6 +1309,13 @@ impl Backend for PodmanBackend {
         // Podman writes the CID file after creating the container. It can be
         // missing or incomplete even after creation (e.g. a write error or kill).
         let id = read_cidfile(&cidfile);
+        if id.is_ok()
+            && let Some(snapshot) = snapshot
+        {
+            // Podman needs the source at every start, including after a rollback.
+            // The runtime directory normally gets removed at session teardown.
+            let _ = snapshot.keep();
+        }
         match (result, id) {
             (Ok(()), id) => Ok(id?),
             (Err(error), Ok(id)) => Err(CreateFailure {
@@ -1185,7 +1359,9 @@ impl Backend for PodmanBackend {
 
     fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output> {
         let agent = self.is_agent(name, options.agent)?;
-        self.start_with(name, Some(agent))?;
+        if !options.running_only {
+            self.start_with(name, Some(agent))?;
+        }
         let user = self.user();
         let user_args = if options.as_user {
             user.exec_args(&self.container_home(name)?)
@@ -1199,11 +1375,6 @@ impl Backend for PodmanBackend {
             user_args,
             workdir: options.workdir.as_deref(),
             env: env.as_ref(),
-            graphics_env: if agent {
-                Vec::new()
-            } else {
-                self.graphics().exec_env()
-            },
             interactive: false,
         }
         .build()?;
@@ -1251,7 +1422,6 @@ impl Backend for PodmanBackend {
             user_args: user.exec_args(&home_dir),
             workdir: workdir.as_deref(),
             env: env.as_ref(),
-            graphics_env: self.graphics().exec_env(),
             interactive: true,
         }
         .build()?;
@@ -1415,7 +1585,13 @@ mod tests {
                 std::fs::write(after(args, "--cidfile"), CREATED_ID).unwrap();
                 ""
             }
-            "container" => start_policy_response(args).unwrap_or("box"),
+            "container" => start_policy_response(args).unwrap_or_else(|| {
+                if args.iter().any(|arg| arg.contains(LABEL_DESKTOP_SESSION)) {
+                    DesktopSession::default().runtime_label()
+                } else {
+                    "box"
+                }
+            }),
             _ => "",
         };
         Output {
@@ -1445,7 +1621,6 @@ mod tests {
             user_args: v(&["--user", "1000:1000"]),
             workdir: Some("/work"),
             env: Some(&env),
-            graphics_env: v(&["--env", "DISPLAY=:0"]),
             interactive: true,
         }
         .build()
@@ -1462,8 +1637,6 @@ mod tests {
                 "/work",
                 "--env",
                 "FOO=bar",
-                "--env",
-                "DISPLAY=:0",
                 "box",
                 "sh",
                 "-c",
@@ -1629,13 +1802,302 @@ mod tests {
     }
 
     #[test]
-    fn desktop_create_mounts_home_and_x11() {
+    fn desktop_session_mounts_only_the_selected_wayland_and_pulse_sockets() {
         let h = Harness::new(
-            &[("DISPLAY", ":0"), ("XAUTHORITY", "{root}/cookie")],
+            &[
+                ("XDG_RUNTIME_DIR", "{root}/runtime"),
+                ("WAYLAND_DISPLAY", "wayland-1"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path={root}/runtime/bus"),
+            ],
             create_response,
         );
-        std::fs::write(h.path("cookie"), "cookie").unwrap();
+        std::fs::create_dir_all(h.path("runtime/pulse")).unwrap();
+        let _bus = UnixListener::bind(h.path("runtime/bus")).unwrap();
+        let _other = UnixListener::bind(h.path("runtime/wayland-0")).unwrap();
+        let _wayland = UnixListener::bind(h.path("runtime/wayland-1")).unwrap();
+        let _pulse = UnixListener::bind(h.path("runtime/pulse/native")).unwrap();
+        let host = h.backend.session_host();
+        let args = host
+            .create_args(
+                DesktopSession {
+                    graphics: true,
+                    audio: true,
+                },
+                &mut None,
+            )
+            .unwrap();
+        assert_eq!(
+            volumes(&args),
+            [
+                format!(
+                    "{}:/run/zaribox/wayland:ro,nodev,nosuid,noexec",
+                    h.path("runtime/wayland-1").display()
+                ),
+                format!(
+                    "{}:/run/zaribox/pulse:ro,nodev,nosuid,noexec",
+                    h.path("runtime/pulse/native").display()
+                ),
+            ]
+        );
+        for expected in [
+            "WAYLAND_DISPLAY=/run/zaribox/wayland",
+            "PULSE_SERVER=unix:/run/zaribox/pulse",
+        ] {
+            assert!(args.contains(&s(expected)), "{args:?}");
+        }
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.starts_with("XDG_RUNTIME_DIR=")
+                    || a.starts_with("DBUS_SESSION_BUS_ADDRESS=")),
+            "{args:?}"
+        );
+        for (session, present, absent) in [
+            (
+                DesktopSession {
+                    graphics: true,
+                    audio: false,
+                },
+                "wayland",
+                "pulse",
+            ),
+            (
+                DesktopSession {
+                    graphics: false,
+                    audio: true,
+                },
+                "pulse",
+                "wayland",
+            ),
+        ] {
+            let mounts = volumes(&host.create_args(session, &mut None).unwrap());
+            assert_eq!(mounts.len(), 1);
+            assert!(mounts[0].contains(present) && !mounts[0].contains(absent));
+        }
+    }
+
+    #[test]
+    fn desktop_create_does_not_share_session_sockets_by_default() {
+        let h = Harness::new(
+            &[
+                ("XDG_RUNTIME_DIR", "{root}/runtime"),
+                ("DISPLAY", ":0"),
+                ("DBUS_SESSION_BUS_ADDRESS", "unix:path={root}/runtime/bus"),
+            ],
+            create_response,
+        );
         std::fs::create_dir_all(h.path("x11")).unwrap();
+        std::fs::create_dir_all(h.path("runtime/pulse")).unwrap();
+        let _x11 = UnixListener::bind(h.path("x11/X0")).unwrap();
+        let _wayland = UnixListener::bind(h.path("runtime/wayland-0")).unwrap();
+        let _pulse = UnixListener::bind(h.path("runtime/pulse/native")).unwrap();
+        let home = h.path("home");
+        h.backend
+            .create(&CreateRequest {
+                name: "box",
+                image: "img",
+                home_dir: home.to_str().unwrap(),
+                home_mount: false,
+                policy: &CreatePolicy::default(),
+            })
+            .unwrap();
+        let create = h.find(&["podman", "create"]);
+        assert!(
+            !create.iter().any(|a| a.contains("/runtime")
+                || a.contains("/x11")
+                || a.contains("/host-home")
+                || a.starts_with("DBUS_SESSION_BUS_ADDRESS=")),
+            "{create:?}"
+        );
+    }
+
+    #[test]
+    fn desktop_session_rejects_noncanonical_runtime_socket_selections() {
+        for (wayland, pulse) in [
+            ("bus", "unix:{root}/runtime/bus"),
+            (
+                "{root}/outside/wayland-0",
+                "unix:{root}/outside/pulse/native",
+            ),
+            ("wayland-0", "unix:{root}/runtime/pulse/native"),
+            (
+                "{root}/runtime/./wayland-0",
+                "unix:{root}/runtime/pulse/../bus",
+            ),
+        ] {
+            let h = Harness::new(
+                &[
+                    ("XDG_RUNTIME_DIR", "{root}/runtime"),
+                    ("WAYLAND_DISPLAY", wayland),
+                    ("PULSE_SERVER", pulse),
+                ],
+                create_response,
+            );
+            std::fs::create_dir_all(h.path("outside/pulse")).unwrap();
+            std::fs::create_dir_all(h.path("runtime")).unwrap();
+            let _bus = UnixListener::bind(h.path("runtime/bus")).unwrap();
+            let _outside = UnixListener::bind(h.path("outside/wayland-0")).unwrap();
+            let _pulse = UnixListener::bind(h.path("outside/pulse/native")).unwrap();
+            std::os::unix::fs::symlink("bus", h.path("runtime/wayland-0")).unwrap();
+            std::os::unix::fs::symlink("../outside/pulse", h.path("runtime/pulse")).unwrap();
+            let args = h
+                .backend
+                .session_host()
+                .create_args(
+                    DesktopSession {
+                        graphics: true,
+                        audio: true,
+                    },
+                    &mut None,
+                )
+                .unwrap();
+            assert!(volumes(&args).is_empty(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn desktop_session_excludes_the_configured_bus_even_at_a_conventional_path() {
+        let h = Harness::new(
+            &[
+                ("XDG_RUNTIME_DIR", "{root}/runtime"),
+                ("WAYLAND_DISPLAY", "{root}/runtime/wayland-0"),
+                ("PULSE_SERVER", "unix:{root}/runtime/pulse/native"),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    "unix:abstract=unused;unix:guid=example,path={root}/runtime/wayland%2D0",
+                ),
+            ],
+            create_response,
+        );
+        std::fs::create_dir_all(h.path("runtime/pulse")).unwrap();
+        let _bus = UnixListener::bind(h.path("runtime/wayland-0")).unwrap();
+        let _pulse = UnixListener::bind(h.path("runtime/pulse/native")).unwrap();
+        let host = h.backend.session_host();
+        assert!(host.wayland(&h.path("runtime")).is_none());
+        assert_eq!(
+            host.pulse(&h.path("runtime")),
+            Some(h.path("runtime/pulse/native"))
+        );
+    }
+
+    #[test]
+    fn running_only_exec_does_not_start_or_provision_after_a_stop() {
+        let h = Harness::new(&[], |args| {
+            assert_eq!(args, v(&["podman", "exec", "--user", "0", "box", "true"]));
+            Output {
+                exit_code: 125,
+                stderr: "container is not running".into(),
+                ..Output::default()
+            }
+        });
+        let error = h
+            .backend
+            .exec(
+                "box",
+                &v(&["true"]),
+                &ExecOptions {
+                    agent: Some(false),
+                    running_only: true,
+                    check: true,
+                    ..ExecOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("container is not running"),
+            "{error:#}"
+        );
+        assert_eq!(h.log.borrow().len(), 1);
+    }
+
+    #[test]
+    fn desktop_session_rejects_hard_links_to_the_session_bus() {
+        let h = Harness::new(&[("XDG_RUNTIME_DIR", "{root}/runtime")], create_response);
+        std::fs::create_dir_all(h.path("runtime/pulse")).unwrap();
+        let _bus = UnixListener::bind(h.path("runtime/bus")).unwrap();
+        for path in ["runtime/wayland-0", "runtime/pulse/native"] {
+            std::fs::hard_link(h.path("runtime/bus"), h.path(path)).unwrap();
+        }
+        let args = h
+            .backend
+            .session_host()
+            .create_args(
+                DesktopSession {
+                    graphics: true,
+                    audio: true,
+                },
+                &mut None,
+            )
+            .unwrap();
+        assert!(volumes(&args).is_empty(), "{args:?}");
+    }
+
+    fn test_xauth_record(family: u16, host: &[u8], number: &[u8], cookie: u8) -> Vec<u8> {
+        let mut bytes = family.to_be_bytes().to_vec();
+        for field in [host, number, b"MIT-MAGIC-COOKIE-1", &[cookie; 16]] {
+            bytes.extend((field.len() as u16).to_be_bytes());
+            bytes.extend(field);
+        }
+        bytes
+    }
+
+    #[test]
+    fn desktop_xauthority_uses_kernel_hostname_not_shell_hostname() {
+        let h = Harness::new(
+            &[
+                ("HOSTNAME", "stale-shell-hostname"),
+                ("XAUTHORITY", "{root}/cookie"),
+            ],
+            create_response,
+        );
+        let runtime = h.path("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let kernel = std::fs::read("/proc/sys/kernel/hostname").unwrap();
+        let input = [
+            test_xauth_record(256, b"stale-shell-hostname", b"4", 1),
+            test_xauth_record(256, kernel.strip_suffix(b"\n").unwrap(), b"4", 2),
+        ]
+        .concat();
+        std::fs::write(h.path("cookie"), input).unwrap();
+        let snapshot = h
+            .backend
+            .session_host()
+            .xauthority_snapshot(&runtime, "4")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            std::fs::read(snapshot.path().join("xauthority")).unwrap(),
+            test_xauth_record(65535, b"", b"4", 2)
+        );
+    }
+
+    #[test]
+    fn desktop_create_mounts_home_and_x11() {
+        let h = Harness::new(
+            &[
+                ("DISPLAY", ":0.1"),
+                ("XAUTHORITY", "{root}/cookie"),
+                ("XAUTHLOCALHOSTNAME", "local-x11"),
+                ("XDG_RUNTIME_DIR", "{root}/runtime"),
+            ],
+            create_response,
+        );
+        let input = [
+            test_xauth_record(256, b"other-host", b"0", 1),
+            test_xauth_record(256, b"local-x11", b"1", 2),
+            test_xauth_record(0, b"local-x11", b"0", 3),
+            test_xauth_record(65535, b"", b"", 4),
+            test_xauth_record(256, b"local-x11", b"0", 5),
+        ]
+        .concat();
+        std::fs::write(h.path("cookie"), input).unwrap();
+        std::fs::create_dir_all(h.path("runtime")).unwrap();
+        std::fs::set_permissions(h.path("runtime"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::create_dir_all(h.path("x11")).unwrap();
+        let _x11 = UnixListener::bind(h.path("x11/X0")).unwrap();
+        let _other_x11 = UnixListener::bind(h.path("x11/X1")).unwrap();
         let home = h.path("box-home").display().to_string();
         let request = CreateRequest {
             name: "box",
@@ -1643,6 +2105,10 @@ mod tests {
             home_dir: &home,
             home_mount: true,
             policy: &CreatePolicy {
+                desktop_session: DesktopSession {
+                    graphics: true,
+                    audio: false,
+                },
                 extra_flags: v(&["--device", "/dev/fuse"]),
                 ..CreatePolicy::default()
             },
@@ -1658,12 +2124,43 @@ mod tests {
         let mounts = volumes(&create);
         let host_home = h.path("host-home").display().to_string();
         let x11 = h.path("x11").display().to_string();
-        let xauth = h.path("config/zaribox/box/xauth");
+
         assert!(mounts.contains(&format!("{host_home}:{host_home}:rw")));
         assert!(mounts.contains(&format!("{home}:{home}:rslave")));
-        assert!(mounts.contains(&format!("{x11}:{x11}:ro,rslave")));
-        assert!(mounts.contains(&format!("{}:{CONTAINER_XAUTHORITY}:ro", xauth.display())));
-        assert_eq!(std::fs::read_to_string(xauth).unwrap(), "cookie");
+        assert!(
+            mounts.contains(&format!(
+                "{x11}/X0:{X11_SOCKET_DIR}/X0:ro,nodev,nosuid,noexec"
+            )),
+            "{mounts:?}"
+        );
+        assert!(
+            !mounts
+                .iter()
+                .any(|m| m.starts_with(&format!("{x11}:")) || m.contains("/X1"))
+        );
+        let suffix = format!(":{CONTAINER_XAUTHORITY}:ro,nodev,nosuid,noexec");
+        let snapshot = Path::new(mounts.iter().find_map(|m| m.strip_suffix(&suffix)).unwrap());
+        assert_ne!(snapshot, h.path("cookie"));
+        assert_eq!(
+            std::fs::read(snapshot).unwrap(),
+            test_xauth_record(65535, b"", b"0", 5)
+        );
+        assert_eq!(
+            snapshot.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            snapshot
+                .parent()
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert!(create.contains(&s("DISPLAY=:0.1")));
         assert_eq!(after(&create, "--network"), "host");
         assert_eq!(
             &create[create.len() - 5..],
@@ -1795,8 +2292,8 @@ mod tests {
     }
 
     #[test]
-    fn start_refreshes_xauthority_and_reports_failures() {
-        let h = Harness::new(&[("XAUTHORITY", "{root}/cookie")], |args| {
+    fn start_reports_failures() {
+        let h = Harness::new(&[], |args| {
             if args.starts_with(&v(&["podman", "start"])) {
                 Output {
                     exit_code: 125,
@@ -1804,22 +2301,24 @@ mod tests {
                     ..Output::default()
                 }
             } else {
-                Output::default()
+                Output {
+                    stdout: DesktopSession::default().runtime_label().into(),
+                    ..Output::default()
+                }
             }
         });
-        let persisted = h.path("config/zaribox/box/xauth");
-        std::fs::create_dir_all(persisted.parent().unwrap()).unwrap();
-        std::fs::write(&persisted, "old").unwrap();
-        std::fs::write(h.path("cookie"), "new").unwrap();
         let error = h.backend.start_with("box", None).unwrap_err();
         assert_eq!(error.to_string(), "podman start failed: crun: boom");
-        assert_eq!(std::fs::read_to_string(persisted).unwrap(), "new");
     }
 
     #[test]
-    fn exec_forwards_display_sockets() {
+    fn desktop_exec_uses_created_session_environment_not_current_host_session() {
         let h = Harness::new(&[("XDG_RUNTIME_DIR", "{root}/runtime")], |args| Output {
-            stdout: start_policy_response(args).unwrap_or_default().into(),
+            stdout: if args.iter().any(|arg| arg.contains(LABEL_DESKTOP_SESSION)) {
+                s("sockets-v1:graphics")
+            } else {
+                start_policy_response(args).unwrap_or_default().into()
+            },
             ..Output::default()
         });
         std::fs::create_dir_all(h.path("runtime")).unwrap();
@@ -1836,14 +2335,7 @@ mod tests {
             .find(|c| c.starts_with(&v(&["podman", "exec"])) && c.last().unwrap() == "true")
             .cloned()
             .unwrap();
-        for expected in [
-            s("DISPLAY=:0"),
-            s("WAYLAND_DISPLAY=wayland-1"),
-            s("XDG_SESSION_TYPE=wayland"),
-            format!("XDG_RUNTIME_DIR={}", h.path("runtime").display()),
-        ] {
-            assert!(exec.contains(&expected), "{expected} missing from {exec:?}");
-        }
+        assert!(!exec.contains(&s("--env")), "{exec:?}");
 
         let agent = ExecOptions {
             agent: Some(true),
@@ -1882,6 +2374,8 @@ mod tests {
         let h = Harness::new(&[], move |args| {
             let stdout = if args[1] == "inspect" && args[3].contains(".Mounts") {
                 format!("{parent}\t/run/host/p\n")
+            } else if args[1] == "inspect" && args[3].contains(LABEL_DESKTOP_SESSION) {
+                DesktopSession::default().runtime_label().into()
             } else if args[1] == "inspect" {
                 s("/home/box")
             } else {

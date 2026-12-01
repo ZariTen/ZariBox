@@ -8,7 +8,7 @@ You write down what a box should have (image, packages, setup commands, mounts, 
 
 There are two kinds of box:
 
-- DevBox: a long-lived dev environment for you. It has a shell, GUI apps and its own home folder.
+- DevBox: a long-lived dev environment with its own home folder and optional graphics and audio access.
 - AgentBox: a locked-down workspace for an AI agent. It has no GUI, no host home, limited mounts, resource limits and an optional expiry. Agents can drive it through the CLI or the bundled MCP server.
 
 Removing packages or rebuilding a container needs `--force`. A box's home folder is kept when the box is removed.
@@ -26,23 +26,29 @@ cargo install --git https://github.com/ZariTen/ZariBox.git # cargo (Rust 1.88+)
 ## DevBox
 
 ```bash
+cd /path/to/your/project
 zaribox init --desktop       # writes ./devbox.yaml
 zaribox create devbox.yaml   # builds the box
-zaribox enter devbox         # opens a shell in it
+zaribox enter devbox.yaml    # opens a shell in the mounted project
 ```
 
-A DevBox file looks like this:
+The starter mounts the directory containing `devbox.yaml` at `/workspace`. It does not share your host home or desktop session. A minimal DevBox looks like this:
 
 ```yaml
 Name: devbox
 Image: archlinux
-Packages:
-  - git
-  - neovim
-  - fish
-Run:
-  - echo 'exec fish' >> ~/.bashrc
+Workspace:
+  Mounts:
+    - Source: .
+      Target: /workspace
+Runtime:
+  Workdir: /workspace
+Security:
+  Network: private
+Packages: [git, neovim]
 ```
+
+Opt in separately with `Graphics: true`, `Audio: true`, or `HomeMount: true`. These change the container's mounts and require a rebuild. See the [manifest reference](docs/manifest.md#desktop-session-access) for migration and session restart details.
 
 Packages are installed with dnf, apt or pacman, depending on the image (Fedora, Ubuntu or Arch). `zaribox export devbox` adds packages you installed by hand to the file.
 

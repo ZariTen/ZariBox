@@ -211,6 +211,10 @@ impl IdentityFields {
             json!(manifest.workdir.as_deref().unwrap_or(home)),
         );
         fields.insert("labels".into(), json!(manifest.labels));
+        if manifest.profile() == Profile::Default {
+            fields.insert("audio".into(), json!(manifest.desktop_session.audio));
+            fields.insert("graphics".into(), json!(manifest.desktop_session.graphics));
+        }
         // A different runtime gets a distinct derived key even for identical manifests.
         let key = hmac_sha256(
             key,

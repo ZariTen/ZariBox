@@ -67,7 +67,7 @@ pub enum ProfileName {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
-    /// Desktop integration: host network/IPC, graphics, sudo.
+    /// Desktop profile: host network/IPC by default, sudo, optional display/audio.
     #[default]
     Default,
     /// Hardened, isolated AgentBox.
@@ -116,6 +116,13 @@ pub struct Security {
     pub read_only_root_filesystem: bool,
 }
 
+/// Opt-in host desktop session access (not supported by the agent profile).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DesktopSession {
+    pub graphics: bool,
+    pub audio: bool,
+}
+
 /// A validated manifest.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Manifest {
@@ -127,6 +134,7 @@ pub struct Manifest {
     pub image: String,
     pub home_dir: Option<PathBuf>,
     pub home_mount: bool,
+    pub desktop_session: DesktopSession,
     pub extra_flags: Vec<String>,
     pub packages: Vec<String>,
     pub run: Vec<String>,
@@ -193,6 +201,8 @@ struct RawManifest {
     home_dir: Option<String>,
     home_mount: Option<bool>,
     extra_flags: Option<String>,
+    graphics: Option<bool>,
+    audio: Option<bool>,
     packages: Option<Vec<String>>,
     run: Option<Vec<String>>,
 }
@@ -200,7 +210,9 @@ struct RawManifest {
 impl RawManifest {
     fn flat_fields(&self) -> Vec<&'static str> {
         [
+            ("Audio", self.audio.is_some()),
             ("ExtraFlags", self.extra_flags.is_some()),
+            ("Graphics", self.graphics.is_some()),
             ("HomeDir", self.home_dir.is_some()),
             ("HomeMount", self.home_mount.is_some()),
             ("Image", self.image.is_some()),
@@ -417,6 +429,10 @@ fn validate(raw: RawManifest, path: &Path) -> Result<Manifest> {
 
     let home_dir = trimmed(raw.workspace.home_dir.or(raw.home_dir)).map(|dir| paths::expand(&dir));
     let home_mount = raw.workspace.home_mount.or(raw.home_mount).unwrap_or(false);
+    let desktop_session = DesktopSession {
+        graphics: raw.graphics.unwrap_or(false),
+        audio: raw.audio.unwrap_or(false),
+    };
 
     let extra_flags = match trimmed(raw.extra_flags) {
         Some(flags) => shlex::split(&flags).context("ExtraFlags contains unbalanced quotes")?,
@@ -515,6 +531,10 @@ fn validate(raw: RawManifest, path: &Path) -> Result<Manifest> {
             "HomeMount is not allowed with the agent security profile"
         );
         ensure!(
+            !desktop_session.graphics && !desktop_session.audio,
+            "Graphics and Audio are not allowed with the agent security profile"
+        );
+        ensure!(
             extra_flags.is_empty(),
             "ExtraFlags are not allowed with the agent security profile"
         );
@@ -540,6 +560,7 @@ fn validate(raw: RawManifest, path: &Path) -> Result<Manifest> {
         image: resolve_image(&image),
         home_dir,
         home_mount,
+        desktop_session,
         extra_flags,
         packages,
         run,
@@ -564,6 +585,20 @@ mod tests {
 
     fn error(body: &str) -> String {
         format!("{:#}", load_str("box.yaml", body).unwrap_err())
+    }
+
+    #[test]
+    fn desktop_session_options_are_independent_and_agent_manifests_reject_them() {
+        for option in ["Graphics", "Audio"] {
+            let body = format!("Image: alpine\n{option}: true\n");
+            assert!(load_str("box.yaml", &body).is_ok(), "{body}");
+            let body = format!("{body}Security: {{Profile: restricted}}\n");
+            assert!(error(&body).contains("not allowed with the agent security profile"));
+            let body = format!(
+                "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime: {{Image: alpine}}\n{option}: true\n"
+            );
+            assert!(error(&body).contains("must use structured sections"));
+        }
     }
 
     #[test]

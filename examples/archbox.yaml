@@ -4,11 +4,21 @@
 Name: archbox
 Image: archlinux
 
-# Optional: custom home directory (persists across recreations)
-HomeDir: /home/$USER/Documents/Archbox/
+# Source resolves relative to this file. Copy it to the root of your project.
+Workspace:
+  Mounts:
+    - Source: .
+      Target: /workspace
+      Options: [nodev, nosuid]
+Runtime:
+  Workdir: /workspace
+Security:
+  Network: private
 
-# Optional: mount host home directory
-HomeMount: true
+# Optional host access (each is independent).
+# HomeMount: true
+# Graphics: true
+# Audio: true
 
 Packages:
   - base-devel
@@ -21,8 +31,13 @@ Packages:
 
 # Optional: commands to run after package install
 Run:
-  - echo 'exec fish' >> ~/.bashrc
-  - mkdir -p ~/.config/fish && echo 'eval "$(starship init fish)"' >> ~/.config/fish/config.fish
+  - >-
+    touch "$HOME/.bashrc" &&
+    { grep -Fxq 'exec fish' "$HOME/.bashrc" || printf '\n%s\n' 'exec fish' >> "$HOME/.bashrc"; }
+  - >-
+    mkdir -p "$HOME/.config/fish" && touch "$HOME/.config/fish/config.fish" &&
+    { grep -Fxq 'starship init fish | source' "$HOME/.config/fish/config.fish" ||
+    printf '\n%s\n' 'starship init fish | source' >> "$HOME/.config/fish/config.fish"; }
 
 # Optional: extra flags passed to `podman create`
-ExtraFlags: --device nvidia.com/gpu=all
+# ExtraFlags: --device nvidia.com/gpu=all

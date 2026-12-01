@@ -135,11 +135,22 @@ fn desktop_template(name: &str, file: &str) -> String {
 Name: {name}
 Image: archlinux
 
-# Optional: custom home directory (persists across recreations)
-HomeDir: /home/$USER/Documents/{name}/
+# Keep this file at the project root; Source is relative to this file.
+Workspace:
+  Mounts:
+    - Source: .
+      Target: /workspace
+      Options: [nodev, nosuid]
+Runtime:
+  Workdir: /workspace
+Security:
+  Network: private
 
-# Optional: mount host home directory at the same absolute path
-HomeMount: true
+# Optional: share your entire host home at the same absolute path.
+# HomeMount: true
+# Optional: share local display or PulseAudio sockets, independently.
+# Graphics: true
+# Audio: true
 
 Packages:
   - base-devel
@@ -150,8 +161,13 @@ Packages:
 
 # Optional: commands to run as your user after package install
 Run:
-  - echo 'exec fish' >> ~/.bashrc
-  - mkdir -p ~/.config/fish && echo 'eval "$(starship init fish)"' >> ~/.config/fish/config.fish
+  - >-
+    touch "$HOME/.bashrc" &&
+    {{ grep -Fxq 'exec fish' "$HOME/.bashrc" || printf '\n%s\n' 'exec fish' >> "$HOME/.bashrc"; }}
+  - >-
+    mkdir -p "$HOME/.config/fish" && touch "$HOME/.config/fish/config.fish" &&
+    {{ grep -Fxq 'starship init fish | source' "$HOME/.config/fish/config.fish" ||
+    printf '\n%s\n' 'starship init fish | source' >> "$HOME/.config/fish/config.fish"; }}
 "#
     )
 }
@@ -232,6 +248,68 @@ Security:
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn desktop_starter_mounts_the_manifest_directory_instead_of_host_home() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("project/devbox.yaml");
+        scaffold(InitOptions {
+            kind: BoxKind::Desktop,
+            lang: AgentLang::Python,
+            name: None,
+            force: false,
+            path: Some(path.clone()),
+        })
+        .unwrap();
+        let manifest = config::load(&path).unwrap();
+        assert!(!manifest.home_mount);
+        assert!(manifest.home_dir.is_none());
+        assert_eq!(manifest.network(), config::Network::Private);
+        assert_eq!(manifest.workdir.as_deref(), Some("/workspace"));
+        assert_eq!(manifest.mounts.len(), 1);
+        assert_eq!(manifest.mounts[0].source, ".");
+        assert_eq!(manifest.mounts[0].target, "/workspace");
+        assert!(!manifest.mounts[0].read_only);
+    }
+
+    #[test]
+    fn desktop_starter_setup_does_not_append_duplicate_lines() {
+        let dir = tempdir().unwrap();
+        // Existing user configuration need not end in a newline.
+        std::fs::write(dir.path().join(".bashrc"), "# existing bash settings").unwrap();
+        let manifest = config::parse(
+            &desktop_template("devbox", "devbox.yaml"),
+            PathBuf::from("devbox.yaml").as_path(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            for command in &manifest.run {
+                let status = std::process::Command::new("sh")
+                    .args(["-ec", command])
+                    .env("HOME", dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{command}");
+            }
+        }
+        for (file, line) in [
+            (".bashrc", "exec fish"),
+            (".config/fish/config.fish", "starship init fish | source"),
+        ] {
+            let content = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            assert_eq!(
+                content.lines().filter(|s| *s == line).count(),
+                1,
+                "{file}: {content}"
+            );
+            if file == ".bashrc" {
+                assert!(
+                    content.starts_with("# existing bash settings\n"),
+                    "{content}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn hints_name_the_written_file() {

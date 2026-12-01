@@ -96,6 +96,7 @@ pub enum RebuildReason {
     NoAppliedRecord,
     RuntimeIdentityChanged,
     AgentStartupPolicyOutdated,
+    DesktopSessionPolicyOutdated,
     FingerprintBaselineUnavailable,
 }
 
@@ -402,6 +403,7 @@ fn create_policy(manifest: &Manifest, project_id: &str) -> Result<CreatePolicy> 
     );
     Ok(CreatePolicy {
         profile: manifest.profile(),
+        desktop_session: manifest.desktop_session,
         network: manifest.network(),
         mounts: mount_specs(manifest)?,
         workdir: manifest.workdir.clone(),
@@ -560,10 +562,32 @@ impl Service {
         self.plan_manifest(manifest, &store, id.as_deref())
     }
 
-    fn agent_start_policy_outdated(&self, manifest: &Manifest, id: &str) -> Result<bool> {
-        Ok(manifest.profile() == Profile::Agent
-            && self.backend.label(id, LABEL_PROFILE)?.as_deref() == Some(Profile::Agent.as_str())
-            && !self.backend.agent_start_policy_current(id)?)
+    fn runtime_policy_drift(
+        &self,
+        manifest: &Manifest,
+        id: &str,
+    ) -> Result<Option<(RebuildReason, Vec<String>)>> {
+        let agent =
+            self.backend.label(id, LABEL_PROFILE)?.as_deref() == Some(Profile::Agent.as_str());
+        if manifest.profile() == Profile::Agent
+            && agent
+            && !self.backend.agent_start_policy_current(id)?
+        {
+            return Ok(Some((
+                RebuildReason::AgentStartupPolicyOutdated,
+                Vec::new(),
+            )));
+        }
+        if manifest.profile() == Profile::Default
+            && !agent
+            && self.backend.desktop_session(id)?.is_none()
+        {
+            return Ok(Some((
+                RebuildReason::DesktopSessionPolicyOutdated,
+                Vec::new(),
+            )));
+        }
+        Ok(None)
     }
 
     fn plan_manifest(
@@ -578,8 +602,8 @@ impl Service {
         let rebuild = if let Some(id) = id {
             let reason = if baseline.is_none() && record.is_some() {
                 Some((RebuildReason::RuntimeIdentityChanged, Vec::new()))
-            } else if self.agent_start_policy_outdated(manifest, id)? {
-                Some((RebuildReason::AgentStartupPolicyOutdated, Vec::new()))
+            } else if let Some(drift) = self.runtime_policy_drift(manifest, id)? {
+                Some(drift)
             } else if let Some(baseline) = baseline {
                 rebuild_reason(manifest, store, baseline, id)?
             } else {
@@ -686,7 +710,7 @@ impl Service {
             (None, _) => (SyncState::NotApplicable, SyncState::NotApplicable),
             (Some(_), None) => (SyncState::Unknown, SyncState::Unknown),
             (Some(id), Some(record)) => {
-                let config = if self.agent_start_policy_outdated(manifest, id)? {
+                let config = if self.runtime_policy_drift(manifest, id)?.is_some() {
                     SyncState::Drifted
                 } else {
                     match rebuild_reason(manifest, &store, record, id)? {
@@ -745,6 +769,12 @@ impl Service {
     }
 
     fn command_target(&self, manifest: &Manifest, project_id: &str) -> Result<String> {
+        let id = self.owned_command_target(manifest, project_id)?;
+        self.check_desktop_command_policy(manifest, &id, false)?;
+        Ok(id)
+    }
+
+    fn owned_command_target(&self, manifest: &Manifest, project_id: &str) -> Result<String> {
         let name = &manifest.name;
         let id = self.backend.container_id(name)?.with_context(|| {
             format!("container '{name}' does not exist; run 'zaribox create' first")
@@ -761,6 +791,36 @@ impl Service {
             "container '{name}' runtime security profile does not match the manifest; recreate it"
         );
         Ok(id)
+    }
+
+    /// Returns true only for the running-only legacy export path.
+    fn check_desktop_command_policy(
+        &self,
+        manifest: &Manifest,
+        id: &str,
+        exporting: bool,
+    ) -> Result<bool> {
+        if manifest.profile() != Profile::Default {
+            return Ok(false);
+        }
+        let name = &manifest.name;
+        match self.backend.desktop_session(id)? {
+            Some(applied) => ensure!(
+                applied == manifest.desktop_session,
+                "DevBox '{name}' graphics/audio policy differs from the manifest; rebuild with 'zaribox create --recreate'"
+            ),
+            None if exporting => {
+                ensure!(
+                    self.backend.is_running(id)?,
+                    "legacy DevBox '{name}' is stopped; this release will not start it. Use the previous release's 'zaribox export' in a trusted session before recreating if you need its package list"
+                );
+                return Ok(true);
+            }
+            None => bail!(
+                "DevBox '{name}' session policy is outdated; rebuild with 'zaribox create --recreate'"
+            ),
+        }
+        Ok(false)
     }
 
     fn matches_agent_id(&self, id: &str, project_id: &str) -> Result<bool> {
@@ -1000,6 +1060,7 @@ impl Service {
             let options = ExecOptions {
                 as_user: true,
                 agent: Some(manifest.profile() == Profile::Agent),
+                workdir: manifest.workdir.clone(),
                 runtime_env: manifest.env.clone(),
                 check: true,
                 timeout: Some(provision_timeout()?),
@@ -1116,6 +1177,7 @@ impl Service {
                 &ExecOptions {
                     as_user: !request.as_root,
                     check: false,
+                    running_only: false,
                     timeout: Some(deadline.remaining()?),
                     max_output: Some(request.max_output),
                     agent: Some(agent),
@@ -1203,15 +1265,17 @@ impl Service {
         let store = ProjectStore::for_canonical_path(&manifest.path);
         let (_project_lock, _name_lock) =
             self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
-        let id = self.command_target(&manifest, &store.project_id)?;
+        let id = self.owned_command_target(&manifest, &store.project_id)?;
+        let legacy = self.check_desktop_command_policy(&manifest, &id, true)?;
         logging::progress(&format!("reading installed packages from '{name}'"));
         let script = pkgmgr::list_script(PackageManager::detect(&manifest.image));
         let command = ["sh".to_string(), "-c".to_string(), script];
         // A failed listing must not be mistaken for "nothing new installed".
         let options = ExecOptions {
-            as_user: manifest.profile() == Profile::Agent,
+            as_user: legacy || manifest.profile() == Profile::Agent,
             agent: Some(manifest.profile() == Profile::Agent),
             check: true,
+            running_only: legacy,
             ..ExecOptions::default()
         };
         let output = self.backend.exec(&id, &command, &options)?;
@@ -1594,6 +1658,11 @@ pub(crate) mod tests {
                     crate::engine::LABEL_AGENT_START_POLICY.into(),
                     crate::engine::AGENT_START_POLICY.into(),
                 );
+            } else {
+                labels.insert(
+                    crate::engine::LABEL_DESKTOP_SESSION.into(),
+                    request.policy.desktop_session.runtime_label().into(),
+                );
             }
             state.containers.insert(request.name.into(), labels);
             state.next_id += 1;
@@ -1606,6 +1675,9 @@ pub(crate) mod tests {
         }
         fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output> {
             let mut state = self.0.borrow_mut();
+            if options.running_only {
+                ensure!(!state.stopped, "legacy DevBox has stopped");
+            }
             state.exec_users.push(options.as_user);
             state.exec_envs.push(options.effective_env(1000));
             state
@@ -1868,6 +1940,79 @@ pub(crate) mod tests {
         std::os::unix::fs::symlink(&second, &link).unwrap();
         let plan = service.plan(arg(&path)).unwrap();
         assert_eq!(plan.rebuild.unwrap().changed_fields, ["mounts"]);
+    }
+
+    #[test]
+    fn legacy_desktop_session_requires_rebuild_and_cannot_be_entered() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut()
+            .containers
+            .get_mut("dev")
+            .unwrap()
+            .remove("io.zaribox.desktop-session");
+        let plan = serde_json::to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(plan["rebuild"]["reason"], "desktop_session_policy_outdated");
+        assert_eq!(plan["requires_force"], true);
+        let target = path.to_str().unwrap();
+        let status = serde_json::to_value(service.status(target).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "drifted");
+        assert!(format!("{:#}", service.enter(target).unwrap_err()).contains("--recreate"));
+        assert!(
+            fake.borrow()
+                .calls
+                .iter()
+                .all(|call| !call.starts_with("enter "))
+        );
+    }
+
+    #[test]
+    fn desktop_session_opt_ins_report_drift_until_rebuild() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        std::fs::write(
+            &path,
+            "Image: archlinux\nGraphics: true\nAudio: true\nRun: [test-command]\n",
+        )
+        .unwrap();
+        let target = path.to_str().unwrap();
+        let plan = serde_json::to_value(service.plan(arg(&path)).unwrap()).unwrap();
+        assert_eq!(
+            plan["rebuild"]["changed_fields"],
+            serde_json::json!(["audio", "graphics", "run"])
+        );
+        let status = serde_json::to_value(service.status(target).unwrap()).unwrap();
+        assert_eq!(status["config_state"], "drifted");
+        assert!(format!("{:#}", service.enter(target).unwrap_err()).contains("--recreate"));
+        service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    force: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            fake.borrow().containers["dev"]["io.zaribox.desktop-session"],
+            "sockets-v1:graphics,audio"
+        );
+        assert!(
+            fake.borrow()
+                .calls
+                .iter()
+                .any(|call| call.ends_with("test-command"))
+        );
+        assert!(service.plan(arg(&path)).unwrap().actions.is_empty());
+        assert_eq!(service.enter(target).unwrap(), 0);
     }
 
     #[test]
@@ -2534,6 +2679,11 @@ pub(crate) mod tests {
                     "container" if args[4].contains(LABEL_PROFILE) => {
                         Profile::Default.as_str().into()
                     }
+                    "container" if args[4].contains(crate::engine::LABEL_DESKTOP_SESSION) => {
+                        crate::config::DesktopSession::default()
+                            .runtime_label()
+                            .into()
+                    }
                     "container" => "dev".into(),
                     _ => String::new(),
                 };
@@ -2701,6 +2851,34 @@ pub(crate) mod tests {
             std::fs::read_to_string(&path).unwrap(),
             "Image: archlinux\nPackages:\n  - git\n"
         );
+    }
+
+    #[test]
+    fn export_reads_a_running_legacy_devbox_but_will_not_start_a_stopped_one() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        {
+            let mut state = fake.borrow_mut();
+            state
+                .containers
+                .get_mut("dev")
+                .unwrap()
+                .remove(crate::engine::LABEL_DESKTOP_SESSION);
+            state.installed = "vim 9.1\n".into();
+            state.stopped = true;
+            state.calls.clear();
+        }
+        let error = service.export("dev").unwrap_err();
+        assert!(error.to_string().contains("previous release"), "{error:#}");
+        assert!(fake.borrow().calls.is_empty());
+        fake.borrow_mut().stopped = false; // Simulate a legacy box already running.
+        assert_eq!(service.export("dev").unwrap(), ["vim"]);
+        assert_eq!(fake.borrow().calls.len(), 1);
+        assert!(fake.borrow().calls[0].starts_with("exec"));
     }
 
     #[test]
