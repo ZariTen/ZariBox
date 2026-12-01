@@ -29,7 +29,14 @@ pub const LABEL_MANAGED: &str = "io.zaribox.managed";
 pub const LABEL_HOME: &str = "io.zaribox.home";
 pub const LABEL_PROFILE: &str = "io.zaribox.security-profile";
 pub const LABEL_PROJECT: &str = "io.zaribox.project-id";
-const RESERVED_LABELS: &[&str] = &[LABEL_MANAGED, LABEL_HOME, LABEL_PROFILE];
+const LABEL_AGENT_START_POLICY: &str = "io.zaribox.agent-start-policy";
+const AGENT_START_POLICY: &str = "keep-id-user-env-v1";
+const RESERVED_LABELS: &[&str] = &[
+    LABEL_MANAGED,
+    LABEL_HOME,
+    LABEL_PROFILE,
+    LABEL_AGENT_START_POLICY,
+];
 
 // ---------------------------------------------------------------------------
 // Environment abstraction
@@ -87,6 +94,14 @@ pub fn identity_env_args(user: &str, home_dir: &str) -> Vec<String> {
     ]
 }
 
+fn user_runtime_env(env: &StringMap) -> StringMap {
+    // Manifest defaults must not replace the mirrored user's identity.
+    env.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "HOME" | "USER" | "LOGNAME"))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
 /// Host user identity mirrored into containers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostUser {
@@ -107,6 +122,14 @@ impl HostUser {
         let mut args = vec![s("--user"), format!("{}:{}", self.uid, self.gid)];
         args.extend(identity_env_args(&self.name, home_dir));
         args
+    }
+
+    fn check_agent_identity(&self) -> Result<()> {
+        ensure!(
+            self.uid != 0 && self.gid != 0,
+            "AgentBox requires a non-root host user and group"
+        );
+        Ok(())
     }
 }
 
@@ -450,7 +473,6 @@ pub struct CreatePolicy {
     pub profile: Profile,
     pub network: Network,
     pub mounts: Vec<MountSpec>,
-    pub env: StringMap,
     pub workdir: Option<String>,
     pub resources: Resources,
     pub read_only_root: bool,
@@ -466,7 +488,6 @@ impl Default for CreatePolicy {
             profile: Profile::Default,
             network: Network::Host,
             mounts: Vec::new(),
-            env: StringMap::new(),
             workdir: None,
             resources: Resources::default(),
             read_only_root: false,
@@ -546,6 +567,10 @@ pub fn build_create_command(
     check_managed_name(name)?;
     policy.validate()?;
     let agent = policy.is_agent();
+    if agent {
+        host.user.check_agent_identity()?;
+        ensure!(host.rootless, "AgentBox requires rootless Podman");
+    }
     let mut args = vec![
         s("podman"),
         s("create"),
@@ -582,6 +607,8 @@ pub fn build_create_command(
             s("all"),
             s("--security-opt"),
             s("no-new-privileges"),
+            s("--label"),
+            format!("{LABEL_AGENT_START_POLICY}={AGENT_START_POLICY}"),
         ]);
     } else {
         args.extend([s("--security-opt"), s("label=disable")]);
@@ -613,7 +640,6 @@ pub fn build_create_command(
             &mount_options(host.env, &mount.options),
         ));
     }
-    args.extend(env_args(&policy.env));
     for (key, value) in &policy.labels {
         args.extend([s("--label"), format!("{key}={value}")]);
     }
@@ -623,6 +649,9 @@ pub fn build_create_command(
     }
     if host.rootless {
         args.extend([s("--userns"), s("keep-id")]);
+    }
+    if agent {
+        args.extend([s("--user"), format!("{}:{}", host.user.uid, host.user.gid)]);
     }
     if let Some(term) = host.env.var_nonempty("TERM") {
         args.extend([s("--env"), format!("TERM={term}")]);
@@ -650,6 +679,22 @@ pub struct ExecOptions {
     pub agent: Option<bool>,
     pub workdir: Option<String>,
     pub env: Option<StringMap>,
+    /// Manifest defaults, only passed to commands running as a non-root user.
+    pub runtime_env: StringMap,
+}
+
+impl ExecOptions {
+    pub(crate) fn effective_env(&self, host_uid: u32) -> Option<StringMap> {
+        let mut env = if self.as_user && host_uid != 0 {
+            user_runtime_env(&self.runtime_env)
+        } else {
+            StringMap::new()
+        };
+        if let Some(overrides) = &self.env {
+            env.extend(overrides.clone());
+        }
+        (!env.is_empty()).then_some(env)
+    }
 }
 
 /// A failed create can still have produced an independently verified runtime ID.
@@ -674,6 +719,8 @@ pub trait Backend {
         "podman"
     }
     fn runtime_present(&self) -> bool;
+    /// Fail before reconciliation mutates any containers on an unsupported host.
+    fn check_agent_host(&self) -> Result<()>;
     fn container_exists(&self, name: &str) -> Result<bool>;
     /// Resolve a container to its immutable runtime ID, not an image ID.
     fn container_id(&self, name: &str) -> Result<Option<String>>;
@@ -682,7 +729,13 @@ pub trait Backend {
     fn create(&self, request: &CreateRequest<'_>) -> Result<String, CreateFailure>;
     fn initialize(&self, id: &str, request: &CreateRequest<'_>) -> Result<()>;
     fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output>;
-    fn enter(&self, name: &str) -> Result<i32>;
+    /// Apply the same deadline to all subprocesses in this exec operation.
+    fn with_exec_deadline(
+        &self,
+        deadline: process::Deadline,
+        operation: &mut dyn FnMut() -> Result<Output>,
+    ) -> Result<Output>;
+    fn enter(&self, name: &str, runtime_env: &StringMap) -> Result<i32>;
     fn post_install(&self, name: &str, home_dir: &str) -> Result<()>;
     fn start(&self, name: &str) -> Result<()>;
     fn stop(&self, name: &str) -> Result<()>;
@@ -756,7 +809,10 @@ pub struct PodmanBackend {
     env: Box<dyn Env>,
     x11_dir: PathBuf,
     runtime_override: Option<bool>,
+    #[cfg(test)]
+    user_override: Option<HostUser>,
     runtime_seen: Cell<Option<bool>>,
+    exec_deadline: Cell<Option<process::Deadline>>,
     home_cache: RefCell<HashMap<String, String>>,
     agent_cache: RefCell<HashMap<String, bool>>,
 }
@@ -775,7 +831,10 @@ impl PodmanBackend {
             env: Box::new(SystemEnv),
             x11_dir: PathBuf::from(X11_SOCKET_DIR),
             runtime_override: None,
+            #[cfg(test)]
+            user_override: None,
             runtime_seen: Cell::new(None),
+            exec_deadline: Cell::new(None),
             home_cache: RefCell::default(),
             agent_cache: RefCell::default(),
         }
@@ -799,6 +858,10 @@ impl PodmanBackend {
     }
 
     fn user(&self) -> HostUser {
+        #[cfg(test)]
+        if let Some(user) = &self.user_override {
+            return user.clone();
+        }
         HostUser::current(self.env.as_ref())
     }
 
@@ -816,8 +879,26 @@ impl PodmanBackend {
             .map(|home| home.trim_end_matches('/').to_string())
     }
 
+    fn run_with(&self, args: &[String], mut options: RunOptions) -> Result<Output> {
+        if let Some(deadline) = self.exec_deadline.get() {
+            let remaining = deadline.remaining()?;
+            options.timeout = Some(
+                options
+                    .timeout
+                    .map_or(remaining, |limit| limit.min(remaining)),
+            );
+            // Limit preliminary runtime output independently of the command's cap.
+            options.max_output.get_or_insert(CREATE_MAX_OUTPUT);
+        }
+        (self.runner)(args, options)
+    }
+
     fn run(&self, args: &[String]) -> Result<Output> {
-        (self.runner)(args, RunOptions::default())
+        let output = self.run_with(args, RunOptions::default())?;
+        if output.timed_out {
+            return Err(process::DeadlineExceeded.into());
+        }
+        Ok(output)
     }
 
     fn podman(&self, args: &[&str]) -> Result<Output> {
@@ -927,18 +1008,26 @@ impl PodmanBackend {
 
     /// Start the container (refreshing X credentials) and ensure a machine id.
     pub fn start_with(&self, name: &str, agent: Option<bool>) -> Result<()> {
-        if !self.is_agent(name, agent)? {
-            // Graphics files are keyed by runtime name, not the ID used for Podman mutations.
-            let runtime_name = if full_id(name) {
-                self.inspect(name, "{{.Name}}")?
-                    .context("Podman did not return the container name")?
-                    .trim_start_matches('/')
-                    .to_owned()
-            } else {
-                name.to_owned()
-            };
-            self.graphics().refresh_xauthority(&runtime_name)?;
+        if self.is_agent(name, agent)? {
+            self.check_agent_host()?;
+            // Older AgentBoxes may persist manifest environment variables in
+            // their OCI config, which even a provisioning shell would inherit.
+            ensure!(
+                self.label(name, LABEL_AGENT_START_POLICY)?.as_deref() == Some(AGENT_START_POLICY),
+                "AgentBox startup policy is outdated; rebuild with 'zaribox create --recreate'"
+            );
+            return self.lifecycle("start", &[], name);
         }
+        // Graphics files are keyed by runtime name, not the ID used for Podman mutations.
+        let runtime_name = if full_id(name) {
+            self.inspect(name, "{{.Name}}")?
+                .context("Podman did not return the container name")?
+                .trim_start_matches('/')
+                .to_owned()
+        } else {
+            name.to_owned()
+        };
+        self.graphics().refresh_xauthority(&runtime_name)?;
         self.lifecycle("start", &[], name)?;
         let output = self.root_shell(name, MACHINE_ID_SETUP)?;
         check(&output, &format!("initializing the machine id in '{name}'"))
@@ -973,6 +1062,10 @@ impl PodmanBackend {
 }
 
 impl Backend for PodmanBackend {
+    fn check_agent_host(&self) -> Result<()> {
+        self.user().check_agent_identity()
+    }
+
     fn runtime_present(&self) -> bool {
         if let Some(present) = self.runtime_override {
             return present;
@@ -1003,10 +1096,13 @@ impl Backend for PodmanBackend {
     }
 
     fn create(&self, request: &CreateRequest<'_>) -> Result<String, CreateFailure> {
+        let user = self.user();
+        if request.policy.is_agent() {
+            user.check_agent_identity()?;
+        }
         let home_dir = request.home_dir.trim_end_matches('/');
         std::fs::create_dir_all(home_dir)
             .with_context(|| format!("cannot create home directory {home_dir}"))?;
-        let user = self.user();
         let host_home = self
             .host_home()
             .unwrap_or_else(|| format!("/home/{}", user.name));
@@ -1063,20 +1159,43 @@ impl Backend for PodmanBackend {
         Ok(())
     }
 
+    fn with_exec_deadline(
+        &self,
+        deadline: process::Deadline,
+        operation: &mut dyn FnMut() -> Result<Output>,
+    ) -> Result<Output> {
+        struct Restore<'a>(
+            &'a Cell<Option<process::Deadline>>,
+            Option<process::Deadline>,
+        );
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _restore = Restore(
+            &self.exec_deadline,
+            self.exec_deadline.replace(Some(deadline)),
+        );
+        operation()
+    }
+
     fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output> {
         let agent = self.is_agent(name, options.agent)?;
         self.start_with(name, Some(agent))?;
+        let user = self.user();
         let user_args = if options.as_user {
-            self.user().exec_args(&self.container_home(name)?)
+            user.exec_args(&self.container_home(name)?)
         } else {
             vec![s("--user"), s("0")]
         };
+        let env = options.effective_env(user.uid);
         let args = ExecCommand {
             name,
             command,
             user_args,
             workdir: options.workdir.as_deref(),
-            env: options.env.as_ref(),
+            env: env.as_ref(),
             graphics_env: if agent {
                 Vec::new()
             } else {
@@ -1086,7 +1205,7 @@ impl Backend for PodmanBackend {
         }
         .build()?;
         self.check_id_reference(name)?;
-        let output = (self.runner)(
+        let output = self.run_with(
             &args,
             RunOptions {
                 capture: true,
@@ -1100,7 +1219,7 @@ impl Backend for PodmanBackend {
         Ok(output)
     }
 
-    fn enter(&self, name: &str) -> Result<i32> {
+    fn enter(&self, name: &str, runtime_env: &StringMap) -> Result<i32> {
         let shell = self
             .env
             .var_nonempty("SHELL")
@@ -1122,12 +1241,13 @@ impl Backend for PodmanBackend {
         let cwd = std::env::current_dir().context("cannot determine the current directory")?;
         let workdir = mounted_workdir(&cwd, &self.container_mounts(name)?);
         let command = [s("sh"), s("-lc"), login_shell_command(&preferred)];
+        let env = (user.uid != 0).then(|| user_runtime_env(runtime_env));
         let args = ExecCommand {
             name,
             command: &command,
             user_args: user.exec_args(&home_dir),
             workdir: workdir.as_deref(),
-            env: None,
+            env: env.as_ref(),
             graphics_env: self.graphics().exec_env(),
             interactive: true,
         }
@@ -1238,7 +1358,7 @@ mod tests {
                     value.replace("{root}", &root.display().to_string()),
                 );
             }
-            let backend = PodmanBackend::with_hooks(
+            let mut backend = PodmanBackend::with_hooks(
                 Box::new(move |args, _| {
                     runner_log.borrow_mut().push(args.to_vec());
                     Ok(respond(args))
@@ -1250,6 +1370,11 @@ mod tests {
                 Box::new(vars),
                 root.join("x11"),
             );
+            backend.user_override = Some(HostUser {
+                uid: 1000,
+                gid: 1000,
+                name: s("tester"),
+            });
             Self {
                 backend,
                 log,
@@ -1273,8 +1398,10 @@ mod tests {
         }
     }
 
-    fn ok(_: &[String]) -> Output {
-        Output::default()
+    fn start_policy_response(args: &[String]) -> Option<&'static str> {
+        args.iter()
+            .any(|arg| arg.contains(LABEL_AGENT_START_POLICY))
+            .then_some(AGENT_START_POLICY)
     }
 
     const CREATED_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1285,7 +1412,7 @@ mod tests {
                 std::fs::write(after(args, "--cidfile"), CREATED_ID).unwrap();
                 ""
             }
-            "container" => "box",
+            "container" => start_policy_response(args).unwrap_or("box"),
             _ => "",
         };
         Output {
@@ -1402,7 +1529,9 @@ mod tests {
     #[test]
     fn stable_id_lifecycle_uses_anchored_selectors() {
         let h = Harness::new(&[], |args| Output {
-            stdout: if args[1] == "ps" { "" } else { CREATED_ID }.into(),
+            stdout: start_policy_response(args)
+                .unwrap_or_else(|| if args[1] == "ps" { "" } else { CREATED_ID })
+                .into(),
             ..Output::default()
         });
         h.backend.start_with(CREATED_ID, Some(true)).unwrap();
@@ -1548,6 +1677,40 @@ mod tests {
     }
 
     #[test]
+    fn agent_create_rejects_root_before_creating_home_or_calling_podman() {
+        let mut h = Harness::new(&[], create_response);
+        h.backend.user_override.as_mut().unwrap().uid = 0;
+        let home = h.path("home");
+        let request = CreateRequest {
+            name: "agent",
+            image: "img",
+            home_dir: home.to_str().unwrap(),
+            home_mount: false,
+            policy: &CreatePolicy {
+                profile: Profile::Agent,
+                network: Network::None,
+                ..CreatePolicy::default()
+            },
+        };
+        let error = h.backend.create(&request).unwrap_err();
+        assert!(error.error.to_string().contains("non-root host user"));
+        assert!(!home.exists());
+        assert!(h.log.borrow().is_empty());
+    }
+
+    #[test]
+    fn agent_start_rejects_root_before_calling_podman_start() {
+        let mut h = Harness::new(&[], |_| Output {
+            stdout: Profile::Agent.as_str().into(),
+            ..Output::default()
+        });
+        h.backend.user_override.as_mut().unwrap().uid = 0;
+        let error = h.backend.start("agent").unwrap_err();
+        assert!(error.to_string().contains("non-root host user"));
+        assert!(h.log.borrow().iter().all(|args| args[1] == "inspect"));
+    }
+
+    #[test]
     fn agent_create_is_isolated() {
         let h = Harness::new(&[("DISPLAY", ":0")], create_response);
         let policy = CreatePolicy {
@@ -1558,7 +1721,6 @@ mod tests {
                 target: s("/workspace"),
                 options: s("ro"),
             }],
-            env: StringMap::from([(s("CI"), s("true"))]),
             workdir: Some(s("/workspace")),
             resources: Resources {
                 cpus: Some(1.5),
@@ -1581,17 +1743,15 @@ mod tests {
         h.backend.initialize(&id, &request).unwrap();
         let create = h.find(&["podman", "create"]);
         assert_eq!(after(&create, "--network"), "none");
+        assert_eq!(after(&create, "--userns"), "keep-id");
+        assert_eq!(after(&create, "--user"), "1000:1000");
+        assert!(create.contains(&format!("{LABEL_AGENT_START_POLICY}={AGENT_START_POLICY}")));
         assert_eq!(after(&create, "--ipc"), "private");
         assert_eq!(after(&create, "--cap-drop"), "all");
         assert_eq!(after(&create, "--cpus"), "1.5");
         assert_eq!(after(&create, "--pids-limit"), "128");
         assert_eq!(after(&create, "--workdir"), "/workspace");
-        for expected in [
-            "no-new-privileges",
-            "--read-only",
-            "/src:/workspace:ro",
-            "CI=true",
-        ] {
+        for expected in ["no-new-privileges", "--read-only", "/src:/workspace:ro"] {
             assert!(create.contains(&s(expected)), "{expected}");
         }
         assert!(
@@ -1655,7 +1815,10 @@ mod tests {
 
     #[test]
     fn exec_forwards_display_sockets() {
-        let h = Harness::new(&[("XDG_RUNTIME_DIR", "{root}/runtime")], ok);
+        let h = Harness::new(&[("XDG_RUNTIME_DIR", "{root}/runtime")], |args| Output {
+            stdout: start_policy_response(args).unwrap_or_default().into(),
+            ..Output::default()
+        });
         std::fs::create_dir_all(h.path("runtime")).unwrap();
         std::fs::create_dir_all(h.path("x11")).unwrap();
         let _wayland = UnixListener::bind(h.path("runtime/wayland-1")).unwrap();
@@ -1689,6 +1852,27 @@ mod tests {
     }
 
     #[test]
+    fn agent_start_refuses_legacy_container_before_running_it() {
+        let h = Harness::new(&[], |_| Output::default());
+        let error = h.backend.start_with("agent", Some(true)).unwrap_err();
+        assert!(error.to_string().contains("--recreate"));
+        assert!(h.log.borrow().iter().all(|args| args[1] == "inspect"));
+    }
+
+    #[test]
+    fn agent_start_does_not_run_privileged_commands() {
+        let h = Harness::new(&[], |args| Output {
+            stdout: start_policy_response(args).unwrap_or_default().into(),
+            ..Output::default()
+        });
+        h.backend.start_with("agent", Some(true)).unwrap();
+        let calls = h.log.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0][1], "inspect");
+        assert_eq!(calls[1], v(&["podman", "start", "--", "agent"]));
+    }
+
+    #[test]
     fn enter_translates_the_working_directory() {
         let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let parent = cwd.parent().unwrap().display().to_string();
@@ -1705,7 +1889,7 @@ mod tests {
                 ..Output::default()
             }
         });
-        assert_eq!(h.backend.enter("box").unwrap(), 0);
+        assert_eq!(h.backend.enter("box", &StringMap::new()).unwrap(), 0);
         let args = h.interactive.borrow()[0].clone();
         assert_eq!(&args[..3], &v(&["podman", "exec", "-it"])[..]);
         assert_eq!(

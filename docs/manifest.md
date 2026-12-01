@@ -35,15 +35,18 @@ See [`examples/agentbox.yaml`](../examples/agentbox.yaml) for a full file and [`
 Rules:
 
 - No host home, no GUI, Linux capabilities dropped, resource limits applied.
+- Create and start AgentBoxes with a non-root host user and group. Rootless Podman uses `keep-id` and runs the startup process as that user. Rebuild older AgentBoxes with `zaribox create --recreate` before starting them with this policy.
 - Mounts must be inside the manifest's folder. Allow more host folders with `ZARIBOX_ALLOWED_MOUNT_ROOTS` (colon-separated).
 - `Runtime.Packages` runs as root through the image's package manager. Entries are checked so they can't pass package-manager options.
 - `Runtime.Run` and agent commands run as an unprivileged user without sudo.
+- `Runtime.Env` supplies defaults for `Runtime.Run` and unprivileged CLI and MCP commands, not startup or root provisioning. Per-exec environment values override those defaults. The manifest does not override the mirrored `HOME`, `USER`, or `LOGNAME`.
 - Installing packages needs `Security.Network: slirp4netns`, and that network stays on while the box runs. For tighter isolation, bake packages into the image and use `Security.Network: none`.
 - `create` refuses destructive changes (package removal, recreation) unless you pass `--force`, or `allow_destructive=true` over MCP. Use `--recreate` to rebuild on purpose.
 
 ## MCP limits
 
-- Paths are limited to `ZARIBOX_MCP_ROOT`.
+- Manifest paths are literal (no expansion or implicit extension) and must resolve under `ZARIBOX_MCP_ROOT`. Bare AgentBox names use project state scoped to that root.
 - Command output is capped at 1 MiB.
-- Run time is capped by `ZARIBOX_MCP_MAX_TIMEOUT` (900 seconds by default).
+- The exec time budget is capped by `ZARIBOX_MCP_MAX_TIMEOUT` (900 seconds by default). Lock waits, Podman probes and startup, and command output share that budget. Expiry bounds ZariBox’s wait for the local Podman client; it does not guarantee that the command has stopped in the container.
+- Lock acquisition uses nonblocking opens and checks the budget during setup. Use local storage for state and runtime locks: the deadline cannot interrupt a stalled kernel filesystem operation.
 - `zaribox_remove` needs `confirm=true`.

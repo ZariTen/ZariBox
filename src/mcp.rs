@@ -5,7 +5,10 @@
 //! Tools only operate on versioned AgentBox manifests inside the project root
 //! (`$ZARIBOX_MCP_ROOT`, default: the working directory).
 
+use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -15,9 +18,11 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::config::{Manifest, Profile, StringMap};
+use crate::config::{self, Manifest, StringMap};
 use crate::paths;
-use crate::service::{DEFAULT_LOCK_TIMEOUT, EnsureOptions, ExecRequest, Service};
+use crate::process::Deadline;
+use crate::service::{Access, DEFAULT_LOCK_TIMEOUT, EnsureOptions, ExecRequest, Service};
+use crate::state;
 
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const DEFAULT_MAX_TIMEOUT: Duration = Duration::from_secs(900);
@@ -157,7 +162,7 @@ const TOOLS: &[ToolSpec] = &[
                         "target": string_prop(TARGET_DESC),
                         "argv": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
                         "timeout": { "type": "number", "default": 300,
-                                     "description": "Seconds; bounded by ZARIBOX_MCP_MAX_TIMEOUT" },
+                                     "description": "Seconds for locks, runtime startup and command output; bounded by ZARIBOX_MCP_MAX_TIMEOUT" },
                         "workdir": string_prop("Working directory inside the container"),
                         "env": { "type": "object", "additionalProperties": { "type": "string" } } },
                     "required": ["target", "argv"], "additionalProperties": false })
@@ -277,58 +282,88 @@ impl Tools {
         })
     }
 
-    /// Resolve `path` (relative paths are taken from the project root).
-    fn inside_root(&self, path: &Path) -> Result<PathBuf> {
-        let resolved = paths::canonical(self.root.join(path));
+    /// Resolve an existing literal path relative to the configured root.
+    fn manifest_path(&self, path: &Path) -> Result<PathBuf> {
+        let joined = self.root.join(path);
+        let canonical = std::fs::canonicalize(&joined);
+        let resolved = canonical
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|_| paths::canonical(&joined));
         ensure!(
             resolved.starts_with(&self.root),
             "path is outside the MCP project root '{}': {}",
             self.root.display(),
             resolved.display()
         );
+        ensure!(
+            canonical.is_ok() && resolved.is_file(),
+            "manifest not found: {}",
+            joined.display()
+        );
         Ok(resolved)
     }
 
-    /// Check that a loaded manifest lives inside the project root. Unlike
-    /// [`Self::inside_root`], a relative path here is relative to the working
-    /// directory, which is where the manifest lookup found it.
-    fn manifest_inside_root(&self, manifest_path: &Path) -> Result<PathBuf> {
-        self.inside_root(&paths::canonical(manifest_path))
+    fn load_agent_file(&self, resolved: &Path) -> Result<Manifest> {
+        // Verify the opened object before reading it: a pathname can change
+        // between canonicalization and open. O_PATH doesn't open a device or
+        // block on a FIFO if another process replaces the file.
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(nix::libc::O_PATH | nix::libc::O_NOFOLLOW)
+            .open(resolved)
+            .with_context(|| format!("cannot open manifest {}", resolved.display()))?;
+        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        ensure!(
+            file.metadata()?.is_file() && std::fs::canonicalize(&fd_path)? == resolved,
+            "manifest path changed during resolution: {}",
+            resolved.display()
+        );
+        let text = std::fs::read_to_string(&fd_path)
+            .with_context(|| format!("cannot read manifest {}", resolved.display()))?;
+        let manifest = config::parse(&text, resolved)?;
+        Service::check_agent_manifest(&manifest)?;
+        Ok(manifest)
     }
 
-    fn load(&self, path: &Path) -> Result<Manifest> {
-        let text = path.to_str().context("manifest path is not valid UTF-8")?;
-        self.service.load(Some(text))
-    }
-
-    /// Resolve a manifest path (`manifest = true`) or an AgentBox name/path.
+    /// Paths are literal: no shell expansion or implicit extension. Names are
+    /// matched against scoped state, never against files in the server's CWD.
     fn agent_manifest(&self, target: &str, manifest: bool) -> Result<Manifest> {
+        ensure!(
+            !target.is_empty(),
+            "manifest path or AgentBox name is required"
+        );
         let direct = Path::new(target);
-        let looks_like_path = manifest
-            || direct.is_absolute()
-            || target.contains('/')
+        if manifest
+            || !config::is_name(target)
             || matches!(
                 direct.extension().and_then(|e| e.to_str()),
                 Some("yaml" | "yml")
             )
-            || self.root.join(direct).is_file();
-        let config = if looks_like_path {
-            self.load(&self.inside_root(direct)?)?
-        } else {
-            let config = self.service.load(Some(target))?;
-            self.manifest_inside_root(&config.path)?;
-            config
-        };
+            || self.root.join(direct).symlink_metadata().is_ok()
+        {
+            return self.load_agent_file(&self.manifest_path(direct)?);
+        }
+        let mut matches = state::all_records()
+            .into_iter()
+            .filter(|record| {
+                record.container_name == target && Service::agent_record_in(record, &self.root)
+            })
+            .map(|record| record.config_path)
+            .filter(|path| path.is_file());
+        let path = matches
+            .next()
+            .with_context(|| format!("no AgentBox named '{target}' under the MCP project root"))?;
         ensure!(
-            config.is_agent_box(),
-            "MCP tools only operate on versioned AgentBox manifests"
+            matches.next().is_none(),
+            "ambiguous AgentBox name '{target}'; use a manifest path"
         );
-        Ok(config)
-    }
-
-    fn manifest_arg(&self, manifest: &str) -> Result<String> {
-        let config = self.agent_manifest(manifest, true)?;
-        Ok(config.path.to_string_lossy().into_owned())
+        let manifest = self.load_agent_file(&path)?;
+        ensure!(
+            manifest.name == target,
+            "manifest no longer describes AgentBox '{target}'; use its path"
+        );
+        Ok(manifest)
     }
 
     /// Dispatch a tool call; the result is always a JSON object.
@@ -336,27 +371,31 @@ impl Tools {
         let value = match name {
             "zaribox_validate" => {
                 let args: ManifestArgs = parse_args(args)?;
-                let path = self.manifest_arg(&args.manifest)?;
-                serde_json::to_value(self.service.validate(Some(&path))?)?
+                let manifest = self.agent_manifest(&args.manifest, true)?;
+                serde_json::to_value(Service::validate_loaded(&manifest))?
             }
             "zaribox_plan" => {
                 let args: ManifestArgs = parse_args(args)?;
-                let path = self.manifest_arg(&args.manifest)?;
-                serde_json::to_value(self.service.plan(Some(&path))?)?
+                let manifest = self.agent_manifest(&args.manifest, true)?;
+                serde_json::to_value(self.service.plan_loaded(&manifest, Access::AgentOnly)?)?
             }
             "zaribox_create" => {
                 let args: CreateArgs = parse_args(args)?;
-                let path = self.manifest_arg(&args.manifest)?;
+                let manifest = self.agent_manifest(&args.manifest, true)?;
                 let options = EnsureOptions {
                     force: args.allow_destructive,
                     ..EnsureOptions::default()
                 };
-                serde_json::to_value(self.service.ensure(Some(&path), options)?)?
+                serde_json::to_value(self.service.ensure_loaded(
+                    &manifest,
+                    options,
+                    Access::AgentOnly,
+                )?)?
             }
             "zaribox_status" => {
                 let args: TargetArgs = parse_args(args)?;
                 let config = self.agent_manifest(&args.target, false)?;
-                serde_json::to_value(self.service.status(&config.path.to_string_lossy())?)?
+                serde_json::to_value(self.service.status_loaded(&config, Access::AgentOnly)?)?
             }
             "zaribox_exec" => {
                 let args: ExecArgs = parse_args(args)?;
@@ -376,6 +415,7 @@ impl Tools {
                             self.max_timeout.as_secs_f64()
                         )
                     })?;
+                let deadline = Deadline::new(timeout);
                 let config = self.agent_manifest(&args.target, false)?;
                 let request = ExecRequest {
                     argv: args.argv,
@@ -385,24 +425,21 @@ impl Tools {
                     workdir: args.workdir,
                     env: args.env,
                 };
-                serde_json::to_value(self.service.exec(&config.path.to_string_lossy(), request)?)?
+                serde_json::to_value(self.service.exec_loaded(&config, request, deadline)?)?
             }
             "zaribox_remove" => {
                 let args: RemoveArgs = parse_args(args)?;
                 ensure!(args.confirm, "remove requires confirm=true");
                 let config = self.agent_manifest(&args.target, false)?;
-                let path = config.path.to_string_lossy();
-                serde_json::to_value(self.service.destroy(&path, DEFAULT_LOCK_TIMEOUT)?)?
+                serde_json::to_value(self.service.destroy_loaded(
+                    &config,
+                    DEFAULT_LOCK_TIMEOUT,
+                    Access::AgentOnly,
+                )?)?
             }
             "zaribox_list" => {
                 let _: NoArgs = parse_args(args)?;
-                let boxes: Vec<_> = self
-                    .service
-                    .list()?
-                    .into_iter()
-                    .filter(|b| b.security_profile == Profile::Agent)
-                    .filter(|b| self.inside_root(&b.config_path).is_ok())
-                    .collect();
+                let boxes = self.service.list_agents_in(&self.root)?;
                 // Structured tool results must be objects.
                 json!({ "result": boxes })
             }
@@ -752,19 +789,107 @@ mod tests {
     }
 
     #[test]
-    fn name_lookup_checks_manifest_against_working_directory() {
+    fn scoped_operations_require_the_live_agent_profile() {
+        use crate::config::Profile;
+        use crate::engine::LABEL_PROFILE;
         let sandbox = Sandbox::new();
+        sandbox.manifest("agent.yaml", &format!("{AGENT}Metadata:\n  TTL: 0\n"));
+        let (service, fake) = service();
+        let tools = Tools::new(service, Some(sandbox.dir.path().to_path_buf()), None).unwrap();
+        let created = call(
+            &tools,
+            "zaribox_create",
+            json!({ "manifest": "agent.yaml" }),
+        );
+        assert_eq!(created["result"]["isError"], false);
+        let mut state = fake.borrow_mut();
+        state
+            .containers
+            .get_mut("agent")
+            .unwrap()
+            .insert(LABEL_PROFILE.into(), Profile::Default.as_str().into());
+        state.calls.clear();
+        drop(state);
+        for (tool, args) in [
+            ("zaribox_status", json!({ "target": "agent" })),
+            ("zaribox_plan", json!({ "manifest": "agent.yaml" })),
+            (
+                "zaribox_create",
+                json!({ "manifest": "agent.yaml", "allow_destructive": true }),
+            ),
+            (
+                "zaribox_exec",
+                json!({ "target": "agent", "argv": ["true"] }),
+            ),
+            (
+                "zaribox_remove",
+                json!({ "target": "agent", "confirm": true }),
+            ),
+        ] {
+            let response = call(&tools, tool, args);
+            assert!(
+                error_text(&response).contains("profile"),
+                "{tool}: {response}"
+            );
+        }
+        let list = call(&tools, "zaribox_list", json!({}));
+        assert_eq!(list["result"]["structuredContent"]["result"], json!([]));
+        let cleanup = call(&tools, "zaribox_cleanup", json!({}));
+        assert!(error_text(&cleanup).contains("profile"));
+        assert_eq!(cleanup["result"]["structuredContent"]["removed"], json!([]));
+        assert!(fake.borrow().calls.is_empty());
+    }
+
+    #[test]
+    fn manifest_argument_requires_the_exact_file() {
+        let sandbox = Sandbox::new();
+        sandbox.manifest("agent.yaml", AGENT);
         let tools = tools(&sandbox);
-        // A name lookup can return a path relative to the working directory
-        // (here the crate root), which is outside the sandboxed MCP root.
-        let error = tools
-            .manifest_inside_root(Path::new("agent.yaml"))
-            .unwrap_err();
-        assert!(format!("{error:#}").contains("outside the MCP project root"));
+        for path in ["agent", "missing-directory/../agent.yaml"] {
+            let response = call(&tools, "zaribox_validate", json!({ "manifest": path }));
+            assert!(error_text(&response).contains("manifest not found"));
+        }
+    }
+
+    #[test]
+    fn manifest_paths_are_literal_and_resolve_in_root_symlinks() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "$HOME-agent.yaml",
+            &format!("{AGENT}Metadata:\n  Name: sample\n"),
+        );
+        std::os::unix::fs::symlink(&path, sandbox.dir.path().join("alias.yaml")).unwrap();
+        let tools = tools(&sandbox);
+        for manifest in ["$HOME-agent.yaml", "alias.yaml"] {
+            let reply = call(&tools, "zaribox_validate", json!({ "manifest": manifest }));
+            assert_eq!(reply["result"]["isError"], false, "{reply}");
+            assert_eq!(
+                reply["result"]["structuredContent"]["config_path"],
+                json!(path)
+            );
+        }
+    }
+
+    #[test]
+    fn name_lookup_uses_scoped_record_not_implicit_filename() {
+        let sandbox = Sandbox::new();
+        sandbox.manifest("agent.yaml", AGENT);
+        let tools = tools(&sandbox);
+        let response = call(&tools, "zaribox_status", json!({ "target": "agent" }));
+        assert!(error_text(&response).contains("no AgentBox named 'agent'"));
         assert!(
-            tools
-                .manifest_inside_root(&sandbox.dir.path().join("agent.yaml"))
-                .is_ok()
+            !call(
+                &tools,
+                "zaribox_create",
+                json!({ "manifest": "agent.yaml" })
+            )["result"]["isError"]
+                .as_bool()
+                .unwrap()
+        );
+        assert_eq!(
+            call(&tools, "zaribox_status", json!({ "target": "agent" }))["result"]["structuredContent"]
+                ["exists"],
+            true
         );
     }
 

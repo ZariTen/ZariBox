@@ -52,9 +52,11 @@ Packages are installed with dnf, apt or pacman, depending on the image (Fedora, 
 zaribox init --agent                          # writes ./agentbox.yaml (Python; also --lang node or rust)
 zaribox plan agentbox.yaml                    # preview what will happen
 zaribox create agentbox.yaml
-zaribox exec coding-agent -- pytest -q        # run a command, with a timeout and an output cap
+zaribox exec coding-agent -- python --version # run a command with a timeout and output cap
 zaribox remove coding-agent --force
 ```
+
+To have ZariBox install packages at creation, use a manifest like this:
 
 ```yaml
 ApiVersion: zaribox.dev/v1
@@ -67,7 +69,7 @@ Workspace:
     - Source: .
       Target: /workspace
 Runtime:
-  Image: python:3.12
+  Image: fedora:44
   Workdir: /workspace
   Packages: [git, ripgrep]
 Resources:
@@ -75,10 +77,14 @@ Resources:
   Memory: 2GiB
 Security:
   Profile: agent
-  Network: none
+  Network: slirp4netns
 ```
 
-Agent commands run as an unprivileged user without sudo, and there is no interactive shell. Every command takes `--json` for output that scripts and agents can read.
+This network setting lets the package manager reach its repositories and stays enabled while the box runs. For offline execution, use an image with all required tools already installed, omit `Runtime.Packages`, and set `Security.Network: none`. This disables container networking, not image pulls by Podman; use an image already available locally if the host is offline too.
+
+Agent commands run as an unprivileged user without sudo. `zaribox enter` and `exec --root` are unavailable for AgentBoxes; package reconciliation is a separate provisioning operation. Every command takes `--json` for output that scripts and agents can read.
+
+The `exec` timeout is one budget for lock waits, Podman probes and startup, and collecting command output. When it expires, ZariBox stops waiting for the local Podman client; the command may still be running in the container. A timeout is not confirmation of engine-side cancellation.
 
 ## MCP server
 
@@ -95,7 +101,7 @@ Agent commands run as an unprivileged user without sudo, and there is no interac
 }
 ```
 
-It can't touch DevBoxes, open shells or run anything as root. Setup for Cursor and Claude Desktop is in [`docs/mcp/`](docs/mcp/).
+It can't access DevBoxes, open interactive shells or run agent commands as root. Setup for Cursor and Claude Desktop is in [`docs/mcp/`](docs/mcp/).
 
 ## Commands
 

@@ -10,12 +10,13 @@ use serde::Serialize;
 
 use crate::config::{self, Manifest, Profile, StringMap};
 use crate::engine::{
-    Backend, CreatePolicy, CreateRequest, ExecOptions, LABEL_MANAGED, LABEL_PROJECT, MountSpec,
-    PodmanBackend, check_managed_name,
+    Backend, CreatePolicy, CreateRequest, ExecOptions, LABEL_MANAGED, LABEL_PROFILE, LABEL_PROJECT,
+    MountSpec, PodmanBackend, check_managed_name,
 };
 use crate::logging;
 use crate::paths;
 use crate::pkgmgr::{self, PackageManager};
+use crate::process::{Deadline, DeadlineExceeded, Output, TIMEOUT_EXIT_CODE};
 use crate::state::{self, ProjectLock, ProjectRecord, ProjectStore};
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -223,8 +224,8 @@ fn allowed_roots(manifest: &Manifest) -> Vec<PathBuf> {
 }
 
 fn project_dir(manifest: &Manifest) -> PathBuf {
-    let path = paths::canonical(&manifest.path);
-    path.parent().map(Path::to_path_buf).unwrap_or(path)
+    let path = &manifest.path;
+    path.parent().unwrap_or(path).to_path_buf()
 }
 
 fn check_agent_home(manifest: &Manifest) -> Result<()> {
@@ -307,7 +308,6 @@ fn create_policy(manifest: &Manifest, project_id: &str) -> Result<CreatePolicy> 
         profile: manifest.profile(),
         network: manifest.network(),
         mounts: mount_specs(manifest)?,
-        env: manifest.env.clone(),
         workdir: manifest.workdir.clone(),
         resources: state::effective_resources(manifest),
         read_only_root: read_only,
@@ -364,6 +364,12 @@ fn merge_packages(manifest: &Manifest, installed: &[String]) -> Result<Vec<Strin
 // ---------------------------------------------------------------------------
 // Service
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Cli,
+    AgentOnly,
+}
+
 pub struct Service {
     backend: Box<dyn Backend>,
     runtime_lock_root: PathBuf,
@@ -404,16 +410,28 @@ impl Service {
             }
             _ => config::find_manifest(None)?,
         };
-        let manifest = config::load(&path)?;
+        let mut manifest = config::load(&path)?;
+        manifest.path = paths::canonical(&path);
         check_host(&manifest)?;
         Ok(manifest)
     }
 
+    pub(crate) fn check_agent_manifest(manifest: &Manifest) -> Result<()> {
+        ensure!(
+            manifest.is_agent_box(),
+            "MCP tools only operate on versioned AgentBox manifests"
+        );
+        check_host(manifest)
+    }
+
     pub fn validate(&self, target: Option<&str>) -> Result<Validation> {
-        let manifest = self.load(target)?;
-        Ok(Validation {
+        Ok(Self::validate_loaded(&self.load(target)?))
+    }
+
+    pub(crate) fn validate_loaded(manifest: &Manifest) -> Validation {
+        Validation {
             valid: true,
-            config_path: paths::canonical(&manifest.path),
+            config_path: manifest.path.clone(),
             name: manifest.name.clone(),
             image: manifest.image.clone(),
             kind: if manifest.is_agent_box() {
@@ -422,17 +440,28 @@ impl Service {
                 "DesktopBox"
             },
             security_profile: manifest.profile(),
-        })
+        }
     }
 
     pub fn plan(&self, target: Option<&str>) -> Result<Plan> {
-        let manifest = self.load(target)?;
-        let store = ProjectStore::new(&manifest.path);
-        Self::plan_manifest(
-            &manifest,
-            &store,
-            self.backend.container_id(&manifest.name)?.is_some(),
-        )
+        self.plan_loaded(&self.load(target)?, Access::Cli)
+    }
+
+    pub(crate) fn plan_loaded(&self, manifest: &Manifest, access: Access) -> Result<Plan> {
+        let store = ProjectStore::for_canonical_path(&manifest.path);
+        let name = &manifest.name;
+        let _locks = if access == Access::AgentOnly {
+            Some(self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?)
+        } else {
+            None
+        };
+        let id = self.backend.container_id(name)?;
+        if access == Access::AgentOnly
+            && let Some(id) = &id
+        {
+            self.verify_agent_id(id, name, &store.project_id)?;
+        }
+        Self::plan_manifest(manifest, &store, id.is_some())
     }
 
     fn plan_manifest(manifest: &Manifest, store: &ProjectStore, exists: bool) -> Result<Plan> {
@@ -483,7 +512,7 @@ impl Service {
         Ok(Plan {
             project_id: store.project_id.clone(),
             container: manifest.name.clone(),
-            config_path: paths::canonical(&manifest.path),
+            config_path: manifest.path.clone(),
             requires_force: actions.iter().any(|a| a.destructive),
             actions,
             identity_digest: identity,
@@ -491,21 +520,38 @@ impl Service {
     }
 
     pub fn status(&self, target: &str) -> Result<Status> {
-        let manifest = self.load(Some(target))?;
-        let store = ProjectStore::new(&manifest.path);
+        self.status_loaded(&self.load(Some(target))?, Access::Cli)
+    }
+
+    pub(crate) fn status_loaded(&self, manifest: &Manifest, access: Access) -> Result<Status> {
+        let store = ProjectStore::for_canonical_path(&manifest.path);
+        let name = &manifest.name;
+        let _locks = if access == Access::AgentOnly {
+            Some(self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?)
+        } else {
+            None
+        };
         let record = store.load()?;
         let applied = record
             .as_ref()
             .map(|r| r.applied_packages.clone())
             .unwrap_or_default();
         let (install, remove) = state::package_drift(&manifest.packages, &applied);
-        let exists = self.backend.container_exists(&manifest.name)?;
-        let identity = state::identity_digest(&manifest);
+        let id = if access == Access::AgentOnly {
+            let id = self.backend.container_id(name)?;
+            if let Some(id) = &id {
+                self.verify_agent_id(id, name, &store.project_id)?;
+            }
+            id
+        } else {
+            self.backend.container_exists(name)?.then(|| name.clone())
+        };
+        let identity = state::identity_digest(manifest);
         Ok(Status {
             project_id: store.project_id,
             container: manifest.name.clone(),
-            config_path: paths::canonical(&manifest.path),
-            exists,
+            config_path: manifest.path.clone(),
+            exists: id.is_some(),
             config_in_sync: record
                 .as_ref()
                 .is_some_and(|r| r.applied_identity_digest == identity),
@@ -514,8 +560,8 @@ impl Service {
             install,
             remove,
             image: manifest.image.clone(),
-            image_digest: if exists {
-                self.backend.image_digest(&manifest.name)?
+            image_digest: if let Some(id) = &id {
+                self.backend.image_digest(id)?
             } else {
                 None
             },
@@ -546,7 +592,30 @@ impl Service {
             owner.is_some() || manifest.profile() != Profile::Agent,
             "agent container '{name}' has no project ownership label; recreate it"
         );
+        let profile = self.backend.label(&id, LABEL_PROFILE)?;
+        ensure!(
+            profile.as_deref() == Some(manifest.profile().as_str())
+                || (profile.is_none() && manifest.profile() == Profile::Default),
+            "container '{name}' runtime security profile does not match the manifest; recreate it"
+        );
         Ok(id)
+    }
+
+    fn matches_agent_id(&self, id: &str, project_id: &str) -> Result<bool> {
+        Ok(
+            self.backend.label(id, LABEL_MANAGED)?.as_deref() == Some("true")
+                && self.backend.label(id, LABEL_PROJECT)?.as_deref() == Some(project_id)
+                && self.backend.label(id, LABEL_PROFILE)?.as_deref()
+                    == Some(Profile::Agent.as_str()),
+        )
+    }
+
+    fn verify_agent_id(&self, id: &str, name: &str, project_id: &str) -> Result<()> {
+        ensure!(
+            self.matches_agent_id(id, project_id)?,
+            "container '{name}' does not have the required ZariBox ownership and agent profile"
+        );
+        Ok(())
     }
 
     fn verify_owned_id(&self, id: &str, name: &str, project_id: &str) -> Result<()> {
@@ -567,11 +636,12 @@ impl Service {
     ) -> Result<(ProjectLock, ProjectLock)> {
         let start = Instant::now();
         let project = store.lock(timeout)?;
-        let runtime = state::lock_runtime_name(
-            &self.runtime_lock_root,
-            name,
-            timeout.saturating_sub(start.elapsed()),
-        )?;
+        let remaining = timeout.saturating_sub(start.elapsed());
+        ensure!(
+            timeout.is_zero() || !remaining.is_zero(),
+            "timed out before acquiring the runtime name lock"
+        );
+        let runtime = state::lock_runtime_name(&self.runtime_lock_root, name, remaining)?;
         Ok((project, runtime))
     }
 
@@ -606,14 +676,25 @@ impl Service {
 
     /// Create or reconcile the box described by `target`.
     pub fn ensure(&self, target: Option<&str>, options: EnsureOptions) -> Result<Operation> {
-        let manifest = self.load(target)?;
+        self.ensure_loaded(&self.load(target)?, options, Access::Cli)
+    }
+
+    pub(crate) fn ensure_loaded(
+        &self,
+        manifest: &Manifest,
+        options: EnsureOptions,
+        access: Access,
+    ) -> Result<Operation> {
         let backend = self.backend.as_ref();
+        if manifest.profile() == Profile::Agent {
+            backend.check_agent_host()?;
+        }
         ensure!(
             backend.runtime_present(),
             "{} is not installed or not in PATH",
             backend.name()
         );
-        let store = ProjectStore::new(&manifest.path);
+        let store = ProjectStore::for_canonical_path(&manifest.path);
         let operation_id = state::new_operation_id();
         let _session = store.begin_session(&operation_id, "ensure")?;
         let (_project_lock, _name_lock) =
@@ -622,10 +703,10 @@ impl Service {
         // Make the force decision and the mutations against the same verified container.
         let existing = backend.container_id(&manifest.name)?;
         if let Some(id) = &existing {
-            self.verify_owned_id(id, &manifest.name, &store.project_id)?;
+            self.verify_access(id, &manifest.name, &store.project_id, access)?;
         }
         let missing = existing.is_none();
-        let plan = Self::plan_manifest(&manifest, &store, !missing)?;
+        let plan = Self::plan_manifest(manifest, &store, !missing)?;
         let recreate =
             plan.has(|a| matches!(a, Action::Recreate { .. })) || (options.recreate && !missing);
         let force = options.force || options.recreate;
@@ -637,7 +718,7 @@ impl Service {
 
         let mut rollback = Rollback::default();
         let result = self.reconcile(
-            &manifest,
+            manifest,
             &store,
             &operation_id,
             existing,
@@ -719,7 +800,12 @@ impl Service {
                 }
             };
             rollback.created = Some(id.clone());
-            self.verify_owned_id(&id, name, &store.project_id)?;
+            let access = if policy.is_agent() {
+                Access::AgentOnly
+            } else {
+                Access::Cli
+            };
+            self.verify_access(&id, name, &store.project_id, access)?;
             backend.initialize(&id, &request)?;
             actions.push(if rollback.backup.is_some() {
                 "recreate"
@@ -739,6 +825,8 @@ impl Service {
         if needs_create {
             let options = ExecOptions {
                 as_user: true,
+                agent: Some(manifest.profile() == Profile::Agent),
+                runtime_env: manifest.env.clone(),
                 check: true,
                 timeout: Some(provision_timeout()?),
                 max_output: Some(PROVISION_OUTPUT_LIMIT),
@@ -765,7 +853,7 @@ impl Service {
         let mut new_record = ProjectRecord {
             schema_version: state::SCHEMA_VERSION,
             project_id: store.project_id.clone(),
-            config_path: paths::canonical(&manifest.path),
+            config_path: manifest.path.clone(),
             container_name: name.to_string(),
             backend: backend.name().to_string(),
             applied_identity_digest: state::identity_digest(manifest),
@@ -801,29 +889,62 @@ impl Service {
 
     /// Run a bounded, non-interactive command in a managed box.
     pub fn exec(&self, target: &str, request: ExecRequest) -> Result<ExecResult> {
+        let deadline = Deadline::new(request.timeout);
+        self.exec_loaded(&self.load(Some(target))?, request, deadline)
+    }
+
+    pub(crate) fn exec_loaded(
+        &self,
+        manifest: &Manifest,
+        request: ExecRequest,
+        deadline: Deadline,
+    ) -> Result<ExecResult> {
         ensure!(
             !request.argv.is_empty(),
             "at least one command argument is required"
         );
-        let manifest = self.load(Some(target))?;
+        let agent = manifest.profile() == Profile::Agent;
+        ensure!(
+            !agent || !request.as_root,
+            "root execution is disabled for agent-profile containers"
+        );
         let name = &manifest.name;
-        let store = ProjectStore::new(&manifest.path);
-        let (_project_lock, _name_lock) =
-            self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
-        let id = self.command_target(&manifest, &store.project_id)?;
-        let output = self.backend.exec(
-            &id,
-            &request.argv,
-            &ExecOptions {
-                as_user: !request.as_root,
-                check: false,
-                timeout: Some(request.timeout),
-                max_output: Some(request.max_output),
-                agent: Some(manifest.profile() == Profile::Agent),
-                workdir: request.workdir.or_else(|| manifest.workdir.clone()),
-                env: Some(request.env),
+        let output = self.backend.with_exec_deadline(deadline, &mut || {
+            let store = ProjectStore::for_canonical_path(&manifest.path);
+            let locks = self.mutation_locks(
+                &store,
+                name,
+                DEFAULT_LOCK_TIMEOUT.min(deadline.remaining()?),
+            );
+            let (_project_lock, _name_lock) = locks.or_else(|error| {
+                deadline.remaining()?;
+                Err(error)
+            })?;
+            deadline.remaining()?;
+            let id = self.command_target(manifest, &store.project_id)?;
+            self.backend.exec(
+                &id,
+                &request.argv,
+                &ExecOptions {
+                    as_user: !request.as_root,
+                    check: false,
+                    timeout: Some(deadline.remaining()?),
+                    max_output: Some(request.max_output),
+                    agent: Some(agent),
+                    workdir: request.workdir.clone().or_else(|| manifest.workdir.clone()),
+                    env: Some(request.env.clone()),
+                    runtime_env: manifest.env.clone(),
+                },
+            )
+        });
+        let output = match output {
+            Err(error) if error.is::<DeadlineExceeded>() => Output {
+                timed_out: true,
+                exit_code: TIMEOUT_EXIT_CODE,
+                ..Output::default()
             },
-        )?;
+            result => result?,
+        };
         Ok(ExecResult {
             container: name.clone(),
             argv: request.argv,
@@ -848,23 +969,33 @@ impl Service {
             self.backend.name()
         );
         let name = &manifest.name;
-        let store = ProjectStore::new(&manifest.path);
+        let store = ProjectStore::for_canonical_path(&manifest.path);
         let (_project_lock, _name_lock) =
             self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
         let id = self.command_target(&manifest, &store.project_id)?;
         logging::log(&format!("Entering '{name}'..."));
-        self.backend.enter(&id).context("enter failed")
+        self.backend
+            .enter(&id, &manifest.env)
+            .context("enter failed")
     }
 
     /// Stop and remove a managed box and its state; the home is preserved.
     pub fn destroy(&self, target: &str, lock_timeout: Duration) -> Result<Operation> {
-        let manifest = self.load(Some(target))?;
+        self.destroy_loaded(&self.load(Some(target))?, lock_timeout, Access::Cli)
+    }
+
+    pub(crate) fn destroy_loaded(
+        &self,
+        manifest: &Manifest,
+        lock_timeout: Duration,
+        access: Access,
+    ) -> Result<Operation> {
         let name = &manifest.name;
-        let store = ProjectStore::new(&manifest.path);
+        let store = ProjectStore::for_canonical_path(&manifest.path);
         let (_project_lock, _name_lock) = self.mutation_locks(&store, name, lock_timeout)?;
         let mut actions = Vec::new();
         if let Some(id) = self.backend.container_id(name)? {
-            self.remove_owned(&id, name, &store.project_id)?;
+            self.remove_owned(&id, name, &store.project_id, access)?;
             actions.push("destroy");
         }
         store.clear()?;
@@ -881,7 +1012,7 @@ impl Service {
     pub fn export(&self, target: &str) -> Result<Vec<String>> {
         let manifest = self.load(Some(target))?;
         let name = &manifest.name;
-        let store = ProjectStore::new(&manifest.path);
+        let store = ProjectStore::for_canonical_path(&manifest.path);
         let (_project_lock, _name_lock) =
             self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
         let id = self.command_target(&manifest, &store.project_id)?;
@@ -890,6 +1021,8 @@ impl Service {
         let command = ["sh".to_string(), "-c".to_string(), script];
         // A failed listing must not be mistaken for "nothing new installed".
         let options = ExecOptions {
+            as_user: manifest.profile() == Profile::Agent,
+            agent: Some(manifest.profile() == Profile::Agent),
             check: true,
             ..ExecOptions::default()
         };
@@ -930,21 +1063,72 @@ impl Service {
             .collect()
     }
 
-    /// Remove expired boxes and abandoned operation leases.
-    pub fn cleanup(&self) -> CleanupReport {
-        self.cleanup_where(|_| true)
+    pub(crate) fn agent_record_in(record: &ProjectRecord, root: &Path) -> bool {
+        record.security_profile == Profile::Agent
+            && record.config_path.starts_with(root)
+            && record.project_id == state::canonical_project_id(&record.config_path)
+            && paths::canonical(&record.config_path) == record.config_path
     }
 
-    /// Like [`cleanup`], but only AgentBoxes whose manifests lie under `root`.
+    pub(crate) fn list_agents_in(&self, root: &Path) -> Result<Vec<BoxSummary>> {
+        let in_scope = |record: &ProjectRecord| Self::agent_record_in(record, root);
+        let mut boxes = Vec::new();
+        for record in state::all_records().into_iter().filter(&in_scope) {
+            let store = ProjectStore::for_id(record.project_id);
+            let start = Instant::now();
+            let _project_lock = store.lock(DEFAULT_LOCK_TIMEOUT)?;
+            let Some(record) = store.load()?.filter(&in_scope) else {
+                continue;
+            };
+            let _name_lock = state::lock_runtime_name(
+                &self.runtime_lock_root,
+                &record.container_name,
+                DEFAULT_LOCK_TIMEOUT.saturating_sub(start.elapsed()),
+            )?;
+            if record.project_id != store.project_id || !in_scope(&record) {
+                continue;
+            }
+            let id = self.backend.container_id(&record.container_name)?;
+            let running = if let Some(id) = &id {
+                if !self.matches_agent_id(id, &store.project_id)? {
+                    continue;
+                }
+                self.backend.is_running(id)?
+            } else {
+                false
+            };
+            boxes.push(BoxSummary {
+                running,
+                exists: id.is_some(),
+                project_id: store.project_id,
+                name: record.container_name,
+                config_path: record.config_path,
+                image: record.image,
+                image_digest: record.image_digest,
+                security_profile: record.security_profile,
+                expires_at: record.expires_at,
+            });
+        }
+        Ok(boxes)
+    }
+
+    /// Remove expired boxes and abandoned operation leases.
+    pub fn cleanup(&self) -> CleanupReport {
+        self.cleanup_where(Access::Cli, |_| true)
+    }
+
+    /// Like [`cleanup`], but scoped to AgentBoxes under an already canonical root.
     pub fn cleanup_in(&self, root: &Path) -> CleanupReport {
-        let root = paths::canonical(root);
-        self.cleanup_where(move |record| {
-            record.security_profile == Profile::Agent
-                && paths::canonical(&record.config_path).starts_with(&root)
+        self.cleanup_where(Access::AgentOnly, |record| {
+            Self::agent_record_in(record, root)
         })
     }
 
-    fn cleanup_where(&self, include: impl Fn(&ProjectRecord) -> bool) -> CleanupReport {
+    fn cleanup_where(
+        &self,
+        access: Access,
+        include: impl Fn(&ProjectRecord) -> bool,
+    ) -> CleanupReport {
         let now = state::unix_now();
         let mut report = CleanupReport {
             removed: state::cleanup_expired_sessions(now),
@@ -956,7 +1140,7 @@ impl Service {
             .filter(&include);
         for record in expired {
             if let Err(error) =
-                self.remove_expired(&record.project_id, &include, &mut report.removed)
+                self.remove_expired(&record.project_id, access, &include, &mut report.removed)
             {
                 report.errors.push(format!(
                     "cleanup for project {} ('{}'): {error:#}",
@@ -972,6 +1156,7 @@ impl Service {
     fn remove_expired(
         &self,
         project_id: &str,
+        access: Access,
         include: &impl Fn(&ProjectRecord) -> bool,
         removed: &mut Vec<String>,
     ) -> Result<()> {
@@ -1011,14 +1196,21 @@ impl Service {
             self.backend.name()
         );
         if let Some(id) = self.backend.container_id(name)? {
-            self.remove_owned(&id, name, &store.project_id)?;
+            self.remove_owned(&id, name, &store.project_id, access)?;
             removed.push(record.container_name);
         }
         store.clear()
     }
 
-    fn remove_owned(&self, id: &str, name: &str, project_id: &str) -> Result<()> {
-        self.verify_owned_id(id, name, project_id)?;
+    fn verify_access(&self, id: &str, name: &str, project_id: &str, access: Access) -> Result<()> {
+        match access {
+            Access::Cli => self.verify_owned_id(id, name, project_id),
+            Access::AgentOnly => self.verify_agent_id(id, name, project_id),
+        }
+    }
+
+    fn remove_owned(&self, id: &str, name: &str, project_id: &str, access: Access) -> Result<()> {
+        self.verify_access(id, name, project_id, access)?;
         logging::progress(&format!("removing '{name}'"));
         if self.backend.is_running(id)? {
             self.backend
@@ -1099,7 +1291,6 @@ impl Rollback {
 pub(crate) mod tests {
     use super::*;
     use crate::engine::{CreateFailure, LABEL_PROFILE};
-    use crate::process::Output;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
     use std::rc::Rc;
@@ -1141,6 +1332,8 @@ pub(crate) mod tests {
         ids: BTreeMap<String, String>,
         next_id: usize,
         pub calls: Vec<String>,
+        exec_users: Vec<bool>,
+        exec_envs: Vec<Option<StringMap>>,
         pub installed: String,
         pub fail_create: bool,
         occupied_on_create: bool,
@@ -1166,6 +1359,10 @@ pub(crate) mod tests {
     pub(crate) struct FakeBackend(pub Rc<RefCell<FakeState>>);
 
     impl Backend for FakeBackend {
+        fn check_agent_host(&self) -> Result<()> {
+            Ok(())
+        }
+
         fn runtime_present(&self) -> bool {
             true
         }
@@ -1213,6 +1410,8 @@ pub(crate) mod tests {
         }
         fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output> {
             let mut state = self.0.borrow_mut();
+            state.exec_users.push(options.as_user);
+            state.exec_envs.push(options.effective_env(1000));
             state
                 .calls
                 .push(format!("exec {name} {}", command.join(" ")));
@@ -1228,7 +1427,14 @@ pub(crate) mod tests {
                 ..Output::default()
             })
         }
-        fn enter(&self, target: &str) -> Result<i32> {
+        fn with_exec_deadline(
+            &self,
+            _: Deadline,
+            operation: &mut dyn FnMut() -> Result<Output>,
+        ) -> Result<Output> {
+            operation()
+        }
+        fn enter(&self, target: &str, _: &StringMap) -> Result<i32> {
             self.0.borrow_mut().calls.push(format!("enter {target}"));
             Ok(0)
         }
@@ -1305,6 +1511,43 @@ pub(crate) mod tests {
 
     fn arg(path: &Path) -> Option<&str> {
         path.to_str()
+    }
+
+    #[test]
+    fn runtime_env_is_only_forwarded_to_user_commands() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "agent.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime:\n  Image: archlinux\n  Packages: [git]\n  Run: [true-command]\n  Env: { LD_PRELOAD: /workspace/custom.so, KEEP: manifest, REPLACE: manifest, HOME: /bad }\n",
+        );
+        let (service, fake) = service();
+        let manifest = service.load(arg(&path)).unwrap();
+        service
+            .ensure_loaded(&manifest, EnsureOptions::default(), Access::AgentOnly)
+            .unwrap();
+        let mut request = ExecRequest::new(vec!["true".into()]);
+        request.env.insert("REPLACE".into(), "request".into());
+        service.exec(path.to_str().unwrap(), request).unwrap();
+
+        let fake = fake.borrow();
+        assert_eq!(fake.exec_users, [false, true, true]);
+        assert!(fake.exec_envs[0].is_none());
+        let run = fake.exec_envs[1].as_ref().unwrap();
+        assert_eq!(run["LD_PRELOAD"], "/workspace/custom.so");
+        assert_eq!(run["REPLACE"], "manifest");
+        assert!(!run.contains_key("HOME"));
+        let user_exec = fake.exec_envs[2].as_ref().unwrap();
+        assert_eq!(user_exec["KEEP"], "manifest");
+        assert_eq!(user_exec["REPLACE"], "request");
+        assert!(!user_exec.contains_key("HOME"));
+        let mut changed = manifest.clone();
+        changed.env.insert("KEEP".into(), "changed".into());
+        assert!(
+            service
+                .plan_loaded(&changed, Access::Cli)
+                .unwrap()
+                .requires_force
+        );
     }
 
     #[test]
@@ -1697,6 +1940,148 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn agent_package_sync_is_separate_from_user_commands() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "agent.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime:\n  Image: fedora\n  Packages: [git]\n  Run: [true]\nSecurity:\n  Network: slirp4netns\n",
+        );
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let target = path.to_str().unwrap();
+        service
+            .exec(target, ExecRequest::new(vec!["true".into()]))
+            .unwrap();
+        service.export(target).unwrap();
+        assert_eq!(fake.borrow().exec_users, [false, true, true, true]);
+    }
+
+    #[test]
+    fn agent_ad_hoc_commands_disallow_root() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "agent.yaml",
+            "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nRuntime:\n  Image: alpine\n",
+        );
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().calls.clear();
+        let mut request = ExecRequest::new(vec!["true".into()]);
+        request.as_root = true;
+        let error = service.exec(path.to_str().unwrap(), request).unwrap_err();
+        assert!(error.to_string().contains("root execution"));
+        assert!(fake.borrow().calls.is_empty());
+    }
+
+    #[test]
+    fn exec_uses_one_budget_for_engine_probes_start_and_command() {
+        use crate::process::RunOptions;
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: alpine\n");
+        let owner = state::project_id(&path);
+        let id = "a".repeat(64);
+        let log = Rc::new(RefCell::new(Vec::<(String, RunOptions)>::new()));
+        let calls = Rc::clone(&log);
+        let stall = Rc::new(std::cell::Cell::new(false));
+        let stalled_start = Rc::clone(&stall);
+        let backend = PodmanBackend::with_hooks(
+            Box::new(move |args, options| {
+                calls.borrow_mut().push((args[1].clone(), options));
+                if args[1] == "start" && stalled_start.get() {
+                    return Ok(Output {
+                        exit_code: TIMEOUT_EXIT_CODE,
+                        timed_out: true,
+                        ..Output::default()
+                    });
+                }
+                let stdout = match args[1].as_str() {
+                    "ps" if args.iter().any(|arg| arg == "name=^dev$") => {
+                        std::thread::sleep(Duration::from_millis(15));
+                        id.clone()
+                    }
+                    "container" if args[4].contains(LABEL_MANAGED) => "true".into(),
+                    "container" if args[4].contains(LABEL_PROJECT) => owner.clone(),
+                    "container" if args[4].contains(LABEL_PROFILE) => {
+                        Profile::Default.as_str().into()
+                    }
+                    "container" => "dev".into(),
+                    _ => String::new(),
+                };
+                Ok(Output {
+                    stdout,
+                    ..Output::default()
+                })
+            }),
+            Box::new(|_| panic!("exec must be non-interactive")),
+            Box::new(std::collections::HashMap::from([(
+                "XDG_RUNTIME_DIR".into(),
+                sandbox.dir.path().join("unused").display().to_string(),
+            )])),
+            sandbox.dir.path().join("unused-x11"),
+        );
+        let service = Service {
+            backend: Box::new(backend),
+            runtime_lock_root: sandbox.dir.path().join("locks"),
+        };
+        let mut request = ExecRequest::new(vec!["true".into()]);
+        request.as_root = true;
+        request.timeout = Duration::from_secs(2);
+        request.max_output = 17;
+        let result = service
+            .exec(path.to_str().unwrap(), request.clone())
+            .unwrap();
+        assert!(!result.timed_out);
+        {
+            let log = log.borrow();
+            assert!(log.iter().any(|(stage, _)| stage == "start"));
+            let budgets: Vec<_> = log
+                .iter()
+                .map(|(_, opts)| opts.timeout.expect("every subprocess needs a timeout"))
+                .collect();
+            assert!(budgets.windows(2).all(|pair| pair[0] >= pair[1]));
+            assert!(budgets[0] - budgets[1] >= Duration::from_millis(15));
+            assert_eq!(log.last().unwrap().1.max_output, Some(17));
+        }
+        log.borrow_mut().clear();
+        stall.set(true);
+        let result = service.exec(path.to_str().unwrap(), request).unwrap();
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, TIMEOUT_EXIT_CODE);
+        assert_eq!(log.borrow().last().unwrap().0, "start");
+        assert!(service.backend.container_id("dev").unwrap().is_some());
+        assert_eq!(log.borrow().last().unwrap().1.timeout, None);
+    }
+
+    #[test]
+    fn exec_deadline_includes_runtime_lock_wait() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: alpine\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().calls.clear();
+        let lock =
+            state::lock_runtime_name(&service.runtime_lock_root, "dev", Duration::ZERO).unwrap();
+        let mut request = ExecRequest::new(vec!["true".into()]);
+        request.timeout = Duration::from_millis(20);
+        let result = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                drop(lock);
+            });
+            service.exec(path.to_str().unwrap(), request).unwrap()
+        });
+        assert!(result.timed_out);
+        assert_eq!(result.exit_code, 124);
+        assert!(fake.borrow().calls.is_empty());
+    }
+
+    #[test]
     fn exec_destroy_and_cleanup() {
         let sandbox = Sandbox::new();
         let path = sandbox.manifest(
@@ -1875,7 +2260,7 @@ pub(crate) mod tests {
                 .ensure(arg(&path), EnsureOptions::default())
                 .unwrap();
             let first = std::cell::Cell::new(true);
-            let report = service.cleanup_where(|record| {
+            let report = service.cleanup_where(Access::Cli, |record| {
                 if first.replace(false) {
                     let _lock = store.lock(Duration::ZERO).unwrap();
                     let mut updated = store.load().unwrap().unwrap();

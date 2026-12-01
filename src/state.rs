@@ -174,8 +174,11 @@ pub fn state_root() -> PathBuf {
 
 /// Stable identifier derived from the canonical manifest path.
 pub fn project_id(manifest_path: &Path) -> String {
-    let canonical = paths::canonical(manifest_path);
-    sha256_hex(canonical.as_os_str().as_encoded_bytes())[..24].to_string()
+    canonical_project_id(&paths::canonical(manifest_path))
+}
+
+pub(crate) fn canonical_project_id(path: &Path) -> String {
+    sha256_hex(path.as_os_str().as_encoded_bytes())[..24].to_string()
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -246,6 +249,10 @@ pub struct ProjectStore {
 impl ProjectStore {
     pub fn new(manifest_path: &Path) -> Self {
         Self::for_id(project_id(manifest_path))
+    }
+
+    pub(crate) fn for_canonical_path(path: &Path) -> Self {
+        Self::for_id(canonical_project_id(path))
     }
 
     pub fn for_id(project_id: String) -> Self {
@@ -320,21 +327,45 @@ pub(crate) fn lock_runtime_name(root: &Path, name: &str, timeout: Duration) -> R
 }
 
 fn lock_file(path: &Path, timeout: Duration, description: &str) -> Result<ProjectLock> {
+    let start = Instant::now();
+    let remaining = || timeout.saturating_sub(start.elapsed());
+    let check_budget = || -> Result<()> {
+        // A zero duration explicitly requests a single nonblocking attempt.
+        if !timeout.is_zero() && remaining().is_zero() {
+            bail!("timed out waiting for {description}");
+        }
+        Ok(())
+    };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
     }
+    check_budget()?;
     let file = OpenOptions::new()
+        .read(true)
         .create(true)
         .append(true)
         .mode(0o600)
+        .custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW | nix::libc::O_NOCTTY)
         .open(path)
         .with_context(|| format!("cannot open {}", path.display()))?;
-    let start = Instant::now();
+    check_budget()?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("cannot inspect opened lock {}", path.display()))?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "lock {} is not a regular file",
+        path.display()
+    );
     loop {
+        check_budget()?;
         match file.try_lock() {
-            Ok(()) => return Ok(ProjectLock { _file: file }),
+            Ok(()) => {
+                check_budget()?;
+                return Ok(ProjectLock { _file: file });
+            }
             Err(TryLockError::WouldBlock) => {
-                let remaining = timeout.saturating_sub(start.elapsed());
+                let remaining = remaining();
                 if remaining.is_zero() {
                     bail!("timed out waiting for {description}");
                 }
@@ -384,6 +415,54 @@ pub fn cleanup_expired_sessions(now: f64) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("regular");
+        let lock = dir.path().join("link.lock");
+        std::fs::write(&target, "untouched").unwrap();
+        std::os::unix::fs::symlink(&target, &lock).unwrap();
+        assert!(lock_file(&lock, Duration::from_secs(1), "test lock").is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn lock_refuses_a_fifo_without_waiting_for_a_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("named-pipe.lock");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                tx.send(lock_file(&fifo, Duration::from_millis(20), "test lock"))
+                    .unwrap();
+            });
+            let result = rx.recv_timeout(Duration::from_millis(500));
+            // Rescue a blocking open in the regression so the test can exit.
+            let _reader = result.is_err().then(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(nix::libc::O_NONBLOCK)
+                    .open(&fifo)
+                    .unwrap()
+            });
+            if result.is_err() {
+                let _ = rx.recv();
+            }
+            let error = result
+                .expect("opening a lock file blocked on a FIFO")
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("not a regular file"));
+        });
+    }
 
     fn manifest(image: &str) -> Manifest {
         let dir = tempfile::tempdir().unwrap();

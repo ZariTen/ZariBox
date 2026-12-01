@@ -160,7 +160,7 @@ pub enum Command {
 pub struct ExecArgs {
     /// Container name or manifest
     pub target: String,
-    /// Terminate the command after this duration
+    /// Time budget for locks, runtime startup, and command output
     #[arg(long, value_name = "SECONDS", default_value = "300", value_parser = parse_seconds)]
     pub timeout: Duration,
     /// Truncate captured output beyond this size
@@ -172,7 +172,7 @@ pub struct ExecArgs {
     /// Set an environment variable; may be repeated
     #[arg(long = "env", value_name = "KEY=VALUE", value_parser = parse_env)]
     pub env: Vec<(String, String)>,
-    /// Run as root instead of the container user
+    /// Run as root instead of the container user (DevBox only)
     #[arg(long)]
     pub root: bool,
     /// Run a command string through `sh -lc`
