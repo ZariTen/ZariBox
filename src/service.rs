@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
@@ -11,12 +11,12 @@ use serde::Serialize;
 use crate::config::{self, Manifest, Profile, StringMap};
 use crate::engine::{
     Backend, CreatePolicy, CreateRequest, ExecOptions, LABEL_MANAGED, LABEL_PROJECT, MountSpec,
-    PodmanBackend,
+    PodmanBackend, check_managed_name,
 };
 use crate::logging;
 use crate::paths;
 use crate::pkgmgr::{self, PackageManager};
-use crate::state::{self, ProjectRecord, ProjectStore};
+use crate::state::{self, ProjectLock, ProjectRecord, ProjectStore};
 
 pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 const PROVISION_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
@@ -123,6 +123,13 @@ pub struct BoxSummary {
     pub image_digest: Option<String>,
     pub security_profile: Profile,
     pub expires_at: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CleanupReport {
+    pub removed: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -280,6 +287,7 @@ fn mount_specs(manifest: &Manifest) -> Result<Vec<MountSpec>> {
 
 /// Host-side checks that depend on the filesystem.
 fn check_host(manifest: &Manifest) -> Result<()> {
+    check_managed_name(&manifest.name)?;
     if manifest.profile() == Profile::Agent {
         check_agent_home(manifest)?;
     }
@@ -358,6 +366,7 @@ fn merge_packages(manifest: &Manifest, installed: &[String]) -> Result<Vec<Strin
 
 pub struct Service {
     backend: Box<dyn Backend>,
+    runtime_lock_root: PathBuf,
 }
 
 impl Default for Service {
@@ -368,7 +377,10 @@ impl Default for Service {
 
 impl Service {
     pub fn new(backend: Box<dyn Backend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            runtime_lock_root: state::runtime_lock_root(),
+        }
     }
 
     pub fn backend(&self) -> &dyn Backend {
@@ -414,15 +426,20 @@ impl Service {
     }
 
     pub fn plan(&self, target: Option<&str>) -> Result<Plan> {
-        self.plan_manifest(&self.load(target)?)
+        let manifest = self.load(target)?;
+        let store = ProjectStore::new(&manifest.path);
+        Self::plan_manifest(
+            &manifest,
+            &store,
+            self.backend.container_id(&manifest.name)?.is_some(),
+        )
     }
 
-    fn plan_manifest(&self, manifest: &Manifest) -> Result<Plan> {
-        let store = ProjectStore::new(&manifest.path);
+    fn plan_manifest(manifest: &Manifest, store: &ProjectStore, exists: bool) -> Result<Plan> {
         let record = store.load()?;
         let identity = state::identity_digest(manifest);
         let mut actions = Vec::new();
-        let applied: &[String] = if !self.backend.container_exists(&manifest.name)? {
+        let applied: &[String] = if !exists {
             actions.push(Action::Create {
                 image: manifest.image.clone(),
             });
@@ -464,7 +481,7 @@ impl Service {
             })
             .collect();
         Ok(Plan {
-            project_id: store.project_id,
+            project_id: store.project_id.clone(),
             container: manifest.name.clone(),
             config_path: paths::canonical(&manifest.path),
             requires_force: actions.iter().any(|a| a.destructive),
@@ -507,33 +524,59 @@ impl Service {
         })
     }
 
-    fn check_owner(&self, name: &str, project_id: &str, unmanaged: &str) -> Result<Option<String>> {
-        if self.backend.label(name, LABEL_MANAGED)?.as_deref() != Some("true") {
-            bail!("{unmanaged}");
-        }
-        let owner = self.backend.label(name, LABEL_PROJECT)?;
+    fn check_owner(&self, id: &str, name: &str, project_id: &str) -> Result<Option<String>> {
+        ensure!(
+            self.backend.label(id, LABEL_MANAGED)?.as_deref() == Some("true"),
+            "refusing to mutate unmanaged container '{name}'"
+        );
+        let owner = self.backend.label(id, LABEL_PROJECT)?;
         if owner.as_deref().is_some_and(|owner| owner != project_id) {
             bail!("container '{name}' belongs to another ZariBox project");
         }
         Ok(owner)
     }
 
-    fn assert_owned(&self, manifest: &Manifest, project_id: &str) -> Result<()> {
+    fn command_target(&self, manifest: &Manifest, project_id: &str) -> Result<String> {
         let name = &manifest.name;
-        let owner = self.check_owner(
-            name,
-            project_id,
-            &format!("container '{name}' is not managed by ZariBox"),
-        )?;
+        let id = self.backend.container_id(name)?.with_context(|| {
+            format!("container '{name}' does not exist; run 'zaribox create' first")
+        })?;
+        let owner = self.check_owner(&id, name, project_id)?;
         ensure!(
             owner.is_some() || manifest.profile() != Profile::Agent,
             "agent container '{name}' has no project ownership label; recreate it"
         );
+        Ok(id)
+    }
+
+    fn verify_owned_id(&self, id: &str, name: &str, project_id: &str) -> Result<()> {
+        let owner = self.check_owner(id, name, project_id)?;
+        ensure!(
+            owner.is_some(),
+            "container '{name}' has no project ownership label"
+        );
         Ok(())
     }
 
+    /// All callers lock in project → runtime name order. The timeout covers both locks.
+    fn mutation_locks(
+        &self,
+        store: &ProjectStore,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<(ProjectLock, ProjectLock)> {
+        let start = Instant::now();
+        let project = store.lock(timeout)?;
+        let runtime = state::lock_runtime_name(
+            &self.runtime_lock_root,
+            name,
+            timeout.saturating_sub(start.elapsed()),
+        )?;
+        Ok((project, runtime))
+    }
+
     /// Install/remove packages to match the manifest; reports whether any changed.
-    fn sync_packages(&self, manifest: &Manifest, applied: &[String]) -> Result<bool> {
+    fn sync_packages(&self, id: &str, manifest: &Manifest, applied: &[String]) -> Result<bool> {
         let (install, remove) = state::package_drift(&manifest.packages, applied);
         let changed = !(install.is_empty() && remove.is_empty());
         let manager = PackageManager::detect(&manifest.image);
@@ -556,7 +599,7 @@ impl Service {
                 .map(String::from)
                 .chain(packages)
                 .collect();
-            self.backend.exec(&manifest.name, &command, &options)?;
+            self.backend.exec(id, &command, &options)?;
         }
         Ok(changed)
     }
@@ -573,10 +616,16 @@ impl Service {
         let store = ProjectStore::new(&manifest.path);
         let operation_id = state::new_operation_id();
         let _session = store.begin_session(&operation_id, "ensure")?;
-        let _lock = store.lock(options.lock_timeout)?;
+        let (_project_lock, _name_lock) =
+            self.mutation_locks(&store, &manifest.name, options.lock_timeout)?;
 
-        let plan = self.plan_manifest(&manifest)?;
-        let missing = plan.has(|a| matches!(a, Action::Create { .. }));
+        // Make the force decision and the mutations against the same verified container.
+        let existing = backend.container_id(&manifest.name)?;
+        if let Some(id) = &existing {
+            self.verify_owned_id(id, &manifest.name, &store.project_id)?;
+        }
+        let missing = existing.is_none();
+        let plan = Self::plan_manifest(&manifest, &store, !missing)?;
         let recreate =
             plan.has(|a| matches!(a, Action::Recreate { .. })) || (options.recreate && !missing);
         let force = options.force || options.recreate;
@@ -591,15 +640,16 @@ impl Service {
             &manifest,
             &store,
             &operation_id,
+            existing,
             needs_create,
             &mut rollback,
         );
         match result {
             Ok(operation) => Ok(operation),
-            Err(error) => {
-                rollback.undo(backend, &manifest.name);
-                Err(error)
-            }
+            Err(error) => Err(match rollback.undo(backend, &manifest.name) {
+                Ok(()) => error,
+                Err(rollback) => error.context(format!("rollback failed: {rollback:#}")),
+            }),
         }
     }
 
@@ -608,6 +658,7 @@ impl Service {
         manifest: &Manifest,
         store: &ProjectStore,
         operation_id: &str,
+        existing: Option<String>,
         needs_create: bool,
         rollback: &mut Rollback,
     ) -> Result<Operation> {
@@ -622,18 +673,21 @@ impl Service {
         let mut warnings = Vec::new();
         let home = home_for(manifest);
 
-        if needs_create {
-            if backend.container_exists(name)? {
-                self.check_owner(
-                    name,
-                    &store.project_id,
-                    &format!("refusing to replace unmanaged container '{name}'"),
-                )?;
+        let id = if needs_create {
+            let policy = create_policy(manifest, &store.project_id)?;
+            policy.validate()?;
+            if let Some(id) = existing {
                 let backup = format!("{name}.backup-{}", &operation_id[..8]);
-                let was_running = backend.is_running(name)?;
-                let _ = backend.stop(name);
-                backend.rename(name, &backup)?;
-                rollback.backup = Some((backup, was_running));
+                let was_running = backend.is_running(&id)?;
+                let original = rollback.backup.insert(Backup {
+                    id,
+                    was_running,
+                    temporary_name: backup,
+                });
+                if was_running {
+                    backend.stop(&original.id)?;
+                }
+                backend.rename(&original.id, &original.temporary_name)?;
             }
             if !home.exists() {
                 std::fs::create_dir_all(&home)
@@ -641,8 +695,6 @@ impl Service {
                 std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
             }
             let home_str = home.to_string_lossy();
-            let policy = create_policy(manifest, &store.project_id)?;
-            rollback.created = true;
             logging::progress(&format!(
                 "{} '{name}' from {}",
                 if rollback.backup.is_some() {
@@ -652,22 +704,35 @@ impl Service {
                 },
                 manifest.image
             ));
-            backend.create(&CreateRequest {
+            let request = CreateRequest {
                 name,
                 image: &manifest.image,
                 home_dir: &home_str,
                 home_mount: manifest.home_mount,
                 policy: &policy,
-            })?;
+            };
+            let id = match backend.create(&request) {
+                Ok(id) => id,
+                Err(failure) => {
+                    rollback.created = failure.created_id;
+                    return Err(failure.error);
+                }
+            };
+            rollback.created = Some(id.clone());
+            self.verify_owned_id(&id, name, &store.project_id)?;
+            backend.initialize(&id, &request)?;
             actions.push(if rollback.backup.is_some() {
                 "recreate"
             } else {
                 "create"
             });
             applied.clear();
-        }
+            id
+        } else {
+            existing.context("container disappeared during reconciliation")?
+        };
 
-        if self.sync_packages(manifest, &applied)? {
+        if self.sync_packages(&id, manifest, &applied)? {
             actions.push("sync_packages");
         }
 
@@ -688,12 +753,12 @@ impl Service {
             }
             for command in &manifest.run {
                 let argv = ["sh".to_string(), "-lc".to_string(), command.clone()];
-                backend.exec(name, &argv, &options)?;
+                backend.exec(&id, &argv, &options)?;
             }
             if !manifest.run.is_empty() {
                 actions.push("run_post_install");
             }
-            backend.post_install(name, &home.to_string_lossy())?;
+            backend.post_install(&id, &home.to_string_lossy())?;
         }
 
         let now = state::timestamp();
@@ -706,7 +771,7 @@ impl Service {
             applied_identity_digest: state::identity_digest(manifest),
             applied_packages: manifest.packages.clone(),
             image: manifest.image.clone(),
-            image_digest: backend.image_digest(name)?,
+            image_digest: backend.image_digest(&id)?,
             security_profile: manifest.profile(),
             created_at: record.map(|r| r.created_at).unwrap_or_else(|| now.clone()),
             updated_at: now,
@@ -716,12 +781,15 @@ impl Service {
         };
         store.save(&mut new_record)?;
 
-        if let Some((backup, _)) = rollback.backup.take()
-            && let Err(error) = backend.remove(&backup)
+        if let Some(backup) = rollback.backup.take()
+            && let Err(error) = backend.remove(&backup.id)
         {
-            warnings.push(format!("backup cleanup failed: {error:#}"));
+            warnings.push(format!(
+                "backup cleanup failed for {}: {error:#}",
+                backup.id
+            ));
         }
-        rollback.created = false;
+        rollback.created = None;
         Ok(Operation {
             operation_id: operation_id.to_string(),
             changed: !actions.is_empty(),
@@ -739,15 +807,12 @@ impl Service {
         );
         let manifest = self.load(Some(target))?;
         let name = &manifest.name;
-        ensure!(
-            self.backend.container_exists(name)?,
-            "container '{name}' does not exist; run create first"
-        );
         let store = ProjectStore::new(&manifest.path);
-        self.assert_owned(&manifest, &store.project_id)?;
-        let _lock = store.lock(DEFAULT_LOCK_TIMEOUT)?;
+        let (_project_lock, _name_lock) =
+            self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
+        let id = self.command_target(&manifest, &store.project_id)?;
         let output = self.backend.exec(
-            name,
+            &id,
             &request.argv,
             &ExecOptions {
                 as_user: !request.as_root,
@@ -770,22 +835,36 @@ impl Service {
         })
     }
 
+    /// Open an interactive shell in a managed desktop box.
+    pub fn enter(&self, target: &str) -> Result<i32> {
+        let manifest = self.load(Some(target))?;
+        ensure!(
+            manifest.profile() != Profile::Agent,
+            "interactive enter is disabled for agent-profile containers; use 'zaribox exec'"
+        );
+        ensure!(
+            self.backend.runtime_present(),
+            "{} is not installed or not in PATH",
+            self.backend.name()
+        );
+        let name = &manifest.name;
+        let store = ProjectStore::new(&manifest.path);
+        let (_project_lock, _name_lock) =
+            self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
+        let id = self.command_target(&manifest, &store.project_id)?;
+        logging::log(&format!("Entering '{name}'..."));
+        self.backend.enter(&id).context("enter failed")
+    }
+
     /// Stop and remove a managed box and its state; the home is preserved.
     pub fn destroy(&self, target: &str, lock_timeout: Duration) -> Result<Operation> {
         let manifest = self.load(Some(target))?;
         let name = &manifest.name;
         let store = ProjectStore::new(&manifest.path);
-        let _lock = store.lock(lock_timeout)?;
+        let (_project_lock, _name_lock) = self.mutation_locks(&store, name, lock_timeout)?;
         let mut actions = Vec::new();
-        if self.backend.container_exists(name)? {
-            logging::progress(&format!("removing '{name}'"));
-            self.check_owner(
-                name,
-                &store.project_id,
-                &format!("refusing to destroy unmanaged container '{name}'"),
-            )?;
-            let _ = self.backend.stop(name);
-            self.backend.remove(name)?;
+        if let Some(id) = self.backend.container_id(name)? {
+            self.remove_owned(&id, name, &store.project_id)?;
             actions.push("destroy");
         }
         store.clear()?;
@@ -802,13 +881,10 @@ impl Service {
     pub fn export(&self, target: &str) -> Result<Vec<String>> {
         let manifest = self.load(Some(target))?;
         let name = &manifest.name;
-        ensure!(
-            self.backend.container_exists(name)?,
-            "container '{name}' does not exist"
-        );
         let store = ProjectStore::new(&manifest.path);
-        self.assert_owned(&manifest, &store.project_id)?;
-        let _lock = store.lock(DEFAULT_LOCK_TIMEOUT)?;
+        let (_project_lock, _name_lock) =
+            self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?;
+        let id = self.command_target(&manifest, &store.project_id)?;
         logging::progress(&format!("reading installed packages from '{name}'"));
         let script = pkgmgr::list_script(PackageManager::detect(&manifest.image));
         let command = ["sh".to_string(), "-c".to_string(), script];
@@ -817,7 +893,7 @@ impl Service {
             check: true,
             ..ExecOptions::default()
         };
-        let output = self.backend.exec(name, &command, &options)?;
+        let output = self.backend.exec(&id, &command, &options)?;
         let installed: Vec<String> = output
             .stdout
             .lines()
@@ -855,12 +931,12 @@ impl Service {
     }
 
     /// Remove expired boxes and abandoned operation leases.
-    pub fn cleanup(&self) -> Vec<String> {
+    pub fn cleanup(&self) -> CleanupReport {
         self.cleanup_where(|_| true)
     }
 
     /// Like [`cleanup`], but only AgentBoxes whose manifests lie under `root`.
-    pub fn cleanup_in(&self, root: &Path) -> Vec<String> {
+    pub fn cleanup_in(&self, root: &Path) -> CleanupReport {
         let root = paths::canonical(root);
         self.cleanup_where(move |record| {
             record.security_profile == Profile::Agent
@@ -868,47 +944,90 @@ impl Service {
         })
     }
 
-    fn cleanup_where(&self, include: impl Fn(&ProjectRecord) -> bool) -> Vec<String> {
+    fn cleanup_where(&self, include: impl Fn(&ProjectRecord) -> bool) -> CleanupReport {
         let now = state::unix_now();
-        let mut removed = state::cleanup_expired_sessions(now);
+        let mut report = CleanupReport {
+            removed: state::cleanup_expired_sessions(now),
+            errors: Vec::new(),
+        };
         let expired = state::all_records()
             .into_iter()
             .filter(|r| r.expires_at.is_some_and(|at| at <= now))
-            .filter(include);
+            .filter(&include);
         for record in expired {
-            let lock_timeout = Duration::from_millis(100);
-            let outcome = if record.config_path.is_file() {
-                self.destroy(&record.config_path.to_string_lossy(), lock_timeout)
-                    .map(|op| op.changed)
-            } else {
-                self.remove_orphan(&record, lock_timeout)
-            };
-            if outcome.unwrap_or(false) {
-                removed.push(record.container_name);
+            if let Err(error) =
+                self.remove_expired(&record.project_id, &include, &mut report.removed)
+            {
+                report.errors.push(format!(
+                    "cleanup for project {} ('{}'): {error:#}",
+                    record.project_id, record.container_name
+                ));
             }
         }
-        removed
+        report
     }
 
-    /// Remove an expired box whose manifest no longer exists.
-    fn remove_orphan(&self, record: &ProjectRecord, lock_timeout: Duration) -> Result<bool> {
-        let name = &record.container_name;
-        let store = ProjectStore::for_id(record.project_id.clone());
+    /// The discovery snapshot is only a hint. Use the locked record, never a
+    /// fresh manifest, for the removal target and its ownership/scope checks.
+    fn remove_expired(
+        &self,
+        project_id: &str,
+        include: &impl Fn(&ProjectRecord) -> bool,
+        removed: &mut Vec<String>,
+    ) -> Result<()> {
+        let lock_timeout = Duration::from_millis(100);
+        let start = Instant::now();
+        let store = ProjectStore::for_id(project_id.to_owned());
         let _lock = store.lock(lock_timeout)?;
-        let mut removed = false;
-        if self.backend.container_exists(name)? {
-            let managed = self.backend.label(name, LABEL_MANAGED)?.as_deref() == Some("true");
-            let owned = self.backend.label(name, LABEL_PROJECT)?.as_deref()
-                == Some(record.project_id.as_str());
-            if !(managed && owned) {
-                return Ok(false);
-            }
-            let _ = self.backend.stop(name);
-            self.backend.remove(name)?;
-            removed = true;
+        let Some(record) = store.load()? else {
+            return Ok(());
+        };
+        let due =
+            || record.expires_at.is_some_and(|at| at <= state::unix_now()) && include(&record);
+        if !due() {
+            return Ok(());
         }
-        store.clear()?;
-        Ok(removed)
+        let name = &record.container_name;
+        let _name_lock = state::lock_runtime_name(
+            &self.runtime_lock_root,
+            name,
+            lock_timeout.saturating_sub(start.elapsed()),
+        )?;
+        if !due() {
+            return Ok(());
+        }
+        ensure!(
+            record.project_id == store.project_id,
+            "project ID in state does not match its store"
+        );
+        ensure!(
+            record.backend == self.backend.name(),
+            "recorded runtime '{}' is not supported",
+            record.backend
+        );
+        ensure!(
+            self.backend.runtime_present(),
+            "{} is not installed or not in PATH",
+            self.backend.name()
+        );
+        if let Some(id) = self.backend.container_id(name)? {
+            self.remove_owned(&id, name, &store.project_id)?;
+            removed.push(record.container_name);
+        }
+        store.clear()
+    }
+
+    fn remove_owned(&self, id: &str, name: &str, project_id: &str) -> Result<()> {
+        self.verify_owned_id(id, name, project_id)?;
+        logging::progress(&format!("removing '{name}'"));
+        if self.backend.is_running(id)? {
+            self.backend
+                .stop(id)
+                .with_context(|| format!("stopping '{name}' ({id})"))?;
+        }
+        self.backend
+            .remove(id)
+            .with_context(|| format!("removing '{name}' ({id})"))
     }
 }
 
@@ -934,30 +1053,52 @@ fn manifest_for_container(name: &str) -> Result<PathBuf> {
 /// Undo state for a failed `ensure`.
 #[derive(Default)]
 struct Rollback {
-    created: bool,
-    /// Renamed original container and whether it was running.
-    backup: Option<(String, bool)>,
+    created: Option<String>,
+    backup: Option<Backup>,
+}
+
+struct Backup {
+    id: String,
+    was_running: bool,
+    temporary_name: String,
 }
 
 impl Rollback {
-    fn undo(self, backend: &dyn Backend, name: &str) {
-        if self.created && backend.container_exists(name).unwrap_or(false) {
-            let _ = backend.remove(name);
-        }
-        if let Some((backup, was_running)) = self.backup
-            && backend.container_exists(&backup).unwrap_or(false)
-            && backend.rename(&backup, name).is_ok()
-            && was_running
+    fn undo(self, backend: &dyn Backend, name: &str) -> Result<()> {
+        let mut failures = Vec::new();
+        if let Some(id) = self.created
+            && let Err(error) = backend.remove(&id)
         {
-            let _ = backend.start(name);
+            failures.push(format!("removing replacement {id}: {error:#}"));
         }
+        if let Some(backup) = self.backup {
+            // A rename error need not prove the original is still at its old name.
+            let restore = match backend.container_id(name) {
+                Ok(Some(id)) if id == backup.id => Ok(()),
+                Ok(Some(id)) => Err(anyhow::anyhow!("name is occupied by {id}")),
+                Ok(None) => backend.rename(&backup.id, name),
+                Err(error) => Err(error),
+            };
+            if let Err(error) = restore {
+                failures.push(format!(
+                    "restoring '{}' ({}) to '{name}': {error:#}",
+                    backup.temporary_name, backup.id
+                ));
+            } else if backup.was_running
+                && let Err(error) = backend.start(&backup.id)
+            {
+                failures.push(format!("restarting '{name}' ({}): {error:#}", backup.id));
+            }
+        }
+        ensure!(failures.is_empty(), "{}", failures.join("; "));
+        Ok(())
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::engine::LABEL_PROFILE;
+    use crate::engine::{CreateFailure, LABEL_PROFILE};
     use crate::process::Output;
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -997,10 +1138,28 @@ pub(crate) mod tests {
     #[derive(Default)]
     pub(crate) struct FakeState {
         pub containers: BTreeMap<String, StringMap>,
+        ids: BTreeMap<String, String>,
+        next_id: usize,
         pub calls: Vec<String>,
         pub installed: String,
         pub fail_create: bool,
+        occupied_on_create: bool,
+        before_create: Option<Box<dyn FnOnce()>>,
         pub fail_exec: bool,
+        pub fail_remove: Option<String>,
+        existence_alias: bool,
+        fail_stop: bool,
+        fail_after_rename: bool,
+        fail_inspect: Option<String>,
+    }
+
+    impl FakeState {
+        fn container_name<'a>(&'a self, target: &'a str) -> &'a str {
+            self.ids.get(target).map_or_else(
+                || target.strip_prefix("existing-").unwrap_or(target),
+                String::as_str,
+            )
+        }
     }
 
     #[derive(Clone, Default)]
@@ -1011,16 +1170,45 @@ pub(crate) mod tests {
             true
         }
         fn container_exists(&self, name: &str) -> Result<bool> {
-            Ok(self.0.borrow().containers.contains_key(name))
+            let state = self.0.borrow();
+            Ok(state.existence_alias || state.containers.contains_key(name))
         }
-        fn create(&self, request: &CreateRequest<'_>) -> Result<()> {
+        fn container_id(&self, name: &str) -> Result<Option<String>> {
+            let state = self.0.borrow();
+            Ok(state.containers.get(name).map(|_| {
+                state
+                    .ids
+                    .iter()
+                    .find(|(_, target)| *target == name)
+                    .map_or_else(|| format!("existing-{name}"), |(id, _)| id.clone())
+            }))
+        }
+        fn create(&self, request: &CreateRequest<'_>) -> Result<String, CreateFailure> {
+            let before_create = self.0.borrow_mut().before_create.take();
+            if let Some(before_create) = before_create {
+                before_create();
+            }
             let mut state = self.0.borrow_mut();
             state.calls.push(format!("create {}", request.name));
-            ensure!(!state.fail_create, "create failed");
+            if state.occupied_on_create {
+                state
+                    .containers
+                    .insert(request.name.into(), StringMap::new());
+                return Err(anyhow::anyhow!("create failed: name already in use").into());
+            }
+            if state.fail_create {
+                return Err(anyhow::anyhow!("create failed").into());
+            }
             let mut labels = request.policy.labels.clone();
             labels.insert(LABEL_MANAGED.into(), "true".into());
             labels.insert(LABEL_PROFILE.into(), request.policy.profile.as_str().into());
             state.containers.insert(request.name.into(), labels);
+            state.next_id += 1;
+            let id = format!("id-{}", state.next_id);
+            state.ids.insert(id.clone(), request.name.into());
+            Ok(id)
+        }
+        fn initialize(&self, _: &str, _: &CreateRequest<'_>) -> Result<()> {
             Ok(())
         }
         fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output> {
@@ -1040,7 +1228,8 @@ pub(crate) mod tests {
                 ..Output::default()
             })
         }
-        fn enter(&self, _: &str) -> Result<i32> {
+        fn enter(&self, target: &str) -> Result<i32> {
+            self.0.borrow_mut().calls.push(format!("enter {target}"));
             Ok(0)
         }
         fn post_install(&self, _: &str, _: &str) -> Result<()> {
@@ -1051,28 +1240,46 @@ pub(crate) mod tests {
             Ok(())
         }
         fn stop(&self, name: &str) -> Result<()> {
-            self.0.borrow_mut().calls.push(format!("stop {name}"));
+            let mut state = self.0.borrow_mut();
+            state.calls.push(format!("stop {name}"));
+            ensure!(!state.fail_stop, "stop failed");
             Ok(())
         }
         fn remove(&self, name: &str) -> Result<()> {
             let mut state = self.0.borrow_mut();
             state.calls.push(format!("rm {name}"));
-            state.containers.remove(name);
+            ensure!(state.fail_remove.as_deref() != Some(name), "remove failed");
+            let target = state.container_name(name).to_owned();
+            state.containers.remove(&target);
+            state.ids.retain(|_, n| *n != target);
             Ok(())
         }
         fn rename(&self, name: &str, new_name: &str) -> Result<()> {
             let mut state = self.0.borrow_mut();
             state.calls.push(format!("rename {name} {new_name}"));
-            let labels = state.containers.remove(name).context("missing")?;
+            ensure!(
+                !state.containers.contains_key(new_name),
+                "name already in use"
+            );
+            let target = state.container_name(name).to_owned();
+            let labels = state.containers.remove(&target).context("missing")?;
             state.containers.insert(new_name.into(), labels);
+            state.ids.insert(name.into(), new_name.into());
+            ensure!(
+                !std::mem::take(&mut state.fail_after_rename),
+                "rename result unavailable"
+            );
             Ok(())
         }
         fn label(&self, name: &str, key: &str) -> Result<Option<String>> {
-            Ok(self
-                .0
-                .borrow()
+            let state = self.0.borrow();
+            ensure!(
+                state.fail_inspect.as_deref() != Some(name),
+                "inspection unavailable"
+            );
+            Ok(state
                 .containers
-                .get(name)
+                .get(state.container_name(name))
                 .and_then(|l| l.get(key).cloned()))
         }
         fn image_digest(&self, _: &str) -> Result<Option<String>> {
@@ -1086,7 +1293,14 @@ pub(crate) mod tests {
     pub(crate) fn service() -> (Service, Rc<RefCell<FakeState>>) {
         let backend = FakeBackend::default();
         let state = Rc::clone(&backend.0);
-        (Service::new(Box::new(backend)), state)
+        (fake_service(backend), state)
+    }
+
+    fn fake_service(backend: FakeBackend) -> Service {
+        Service {
+            backend: Box::new(backend),
+            runtime_lock_root: state::state_root().join("test-runtime-locks"),
+        }
     }
 
     fn arg(path: &Path) -> Option<&str> {
@@ -1178,13 +1392,276 @@ pub(crate) mod tests {
         {
             let state = fake.borrow();
             assert_eq!(state.containers.keys().collect::<Vec<_>>(), ["dev"]);
-            assert!(state.calls.last().unwrap().starts_with("start dev"));
+            assert_eq!(state.calls.last().unwrap(), "start id-1");
         }
 
         fake.borrow_mut().fail_create = false;
         let op = service.ensure(arg(&path), force).unwrap();
         assert_eq!(op.actions, ["recreate"]);
         assert_eq!(fake.borrow().containers.keys().collect::<Vec<_>>(), ["dev"]);
+    }
+
+    #[test]
+    fn same_runtime_name_serializes_different_projects() {
+        let sandbox = Sandbox::new();
+        let first = sandbox.manifest("first.yaml", "Name: shared\nImage: archlinux\n");
+        let second = sandbox.manifest("second.yaml", "Name: shared\nImage: archlinux\n");
+        let (service, fake) = service();
+        let competing = fake_service(FakeBackend(Rc::clone(&fake)));
+        fake.borrow_mut().before_create = Some(Box::new(move || {
+            let error = competing
+                .ensure(
+                    arg(&second),
+                    EnsureOptions {
+                        lock_timeout: Duration::ZERO,
+                        ..EnsureOptions::default()
+                    },
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("runtime name lock"), "{error:#}");
+        }));
+        service
+            .ensure(arg(&first), EnsureOptions::default())
+            .unwrap();
+        assert_eq!(
+            fake.borrow()
+                .calls
+                .iter()
+                .filter(|c| *c == "create shared")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn failed_create_preserves_unverified_container_and_reports_failed_restore() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().occupied_on_create = true;
+        let error = service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    recreate: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("create failed"), "{message}");
+        assert!(message.contains("rollback failed"), "{message}");
+        let fake = fake.borrow();
+        assert_eq!(fake.containers.get("dev"), Some(&StringMap::new()));
+        assert!(fake.containers.contains_key(fake.container_name("id-1")));
+        assert!(!fake.calls.iter().any(|call| call.starts_with("rm ")));
+    }
+
+    #[test]
+    fn rollback_uses_create_cidfile_even_when_the_process_fails() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let id = "a".repeat(64);
+        for cidfile_content in [Some(id.as_str()), None, Some("incomplete")] {
+            let stdout_id = id.clone();
+            let content = cidfile_content.map(str::to_string);
+            let removals = Rc::new(RefCell::new(Vec::new()));
+            let log = Rc::clone(&removals);
+            let runtime = sandbox.dir.path().join("no-runtime");
+            let backend = PodmanBackend::with_hooks(
+                Box::new(move |args, _| {
+                    let output = match args[1].as_str() {
+                        "create" => {
+                            if let Some(content) = &content {
+                                let index = args.iter().position(|arg| arg == "--cidfile").unwrap();
+                                std::fs::write(&args[index + 1], content).unwrap();
+                            }
+                            Output {
+                                exit_code: 125,
+                                stderr: "create process failed".into(),
+                                stdout: stdout_id.clone(),
+                                ..Output::default()
+                            }
+                        }
+                        "ps" => Output::default(),
+                        "rm" => {
+                            log.borrow_mut().push(args.to_vec());
+                            Output::default()
+                        }
+                        unexpected => panic!("unexpected Podman command: {unexpected}"),
+                    };
+                    Ok(output)
+                }),
+                Box::new(|_| panic!("unexpected interactive runner")),
+                Box::new(std::collections::HashMap::from([(
+                    "XDG_RUNTIME_DIR".into(),
+                    runtime.to_string_lossy().into_owned(),
+                )])),
+                sandbox.dir.path().join("no-x11"),
+            );
+            let service = Service {
+                backend: Box::new(backend),
+                runtime_lock_root: sandbox.dir.path().join("runtime-locks"),
+            };
+            let error = service
+                .ensure(arg(&path), EnsureOptions::default())
+                .unwrap_err();
+            assert!(format!("{error:#}").contains("create process failed"));
+            let expected = if cidfile_content == Some(id.as_str()) {
+                vec![vec![
+                    "podman".into(),
+                    "rm".into(),
+                    "--force".into(),
+                    "--filter".into(),
+                    format!("id=^{id}$"),
+                ]]
+            } else {
+                Vec::<Vec<String>>::new()
+            };
+            assert_eq!(*removals.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn rollback_removes_known_replacement_when_inspection_fails() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().fail_inspect = Some("id-2".into());
+        let error = service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    recreate: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "inspection unavailable");
+        let state = fake.borrow();
+        assert_eq!(state.container_name("id-1"), "dev");
+        assert!(!state.ids.contains_key("id-2"));
+        assert!(state.calls.iter().any(|call| call == "rm id-2"));
+    }
+
+    #[test]
+    fn rollback_restores_original_name_when_rename_result_is_uncertain() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().fail_after_rename = true;
+        let error = service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    recreate: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("rename result unavailable"));
+        let fake = fake.borrow();
+        assert_eq!(fake.container_name("id-1"), "dev");
+        assert_eq!(fake.calls.last().unwrap(), "start id-1");
+    }
+
+    #[test]
+    fn rejects_managed_names_shaped_like_full_runtime_ids() {
+        let sandbox = Sandbox::new();
+        let name = "aB".repeat(32);
+        let path = sandbox.manifest("dev.yaml", &format!("Name: {name}\nImage: archlinux\n"));
+        let (service, _) = service();
+        let error = service.validate(arg(&path)).unwrap_err();
+        assert!(error.to_string().contains("full Podman container ID"));
+    }
+
+    #[test]
+    fn ensure_base_decision_on_exact_runtime_name() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        fake.borrow_mut().existence_alias = true;
+        let plan = service.plan(arg(&path)).unwrap();
+        assert!(plan.has(|action| matches!(action, Action::Create { .. })));
+        assert!(!plan.requires_force);
+        let op = service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        assert_eq!(op.actions, ["create"]);
+    }
+
+    #[test]
+    fn reconciliation_passes_stable_ids_to_package_and_backup_mutations() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\nPackages: [git]\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        std::fs::write(&path, "Image: ubuntu\nPackages: [git]\n").unwrap();
+        service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    force: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        let fake = fake.borrow();
+        for expected in [
+            "exec id-1 ",
+            "stop id-1",
+            "rename id-1 dev.backup-",
+            "exec id-2 ",
+            "rm id-1",
+        ] {
+            assert!(
+                fake.calls.iter().any(|call| call.starts_with(expected)),
+                "{expected}: {:?}",
+                fake.calls
+            );
+        }
+    }
+
+    #[test]
+    fn in_place_reconciliation_requires_ownership() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        std::fs::write(&path, "Image: archlinux\nPackages: [git]\n").unwrap();
+        let store = ProjectStore::new(&path);
+        let previous = store.load().unwrap().unwrap();
+        for labels in [
+            StringMap::new(),
+            StringMap::from([(LABEL_MANAGED.into(), "true".into())]),
+            StringMap::from([
+                (LABEL_MANAGED.into(), "true".into()),
+                (LABEL_PROJECT.into(), "other".into()),
+            ]),
+        ] {
+            fake.borrow_mut().containers.insert("dev".into(), labels);
+            fake.borrow_mut().calls.clear();
+            assert!(
+                service
+                    .ensure(arg(&path), EnsureOptions::default())
+                    .is_err()
+            );
+            assert!(fake.borrow().calls.is_empty());
+            assert_eq!(store.load().unwrap().unwrap(), previous);
+        }
     }
 
     #[test]
@@ -1234,15 +1711,40 @@ pub(crate) mod tests {
             .exec("agent", ExecRequest::new(vec!["id".into()]))
             .unwrap();
         assert_eq!(result.exit_code, 0);
-        assert!(fake.borrow().calls.iter().any(|c| c == "exec agent id"));
+        assert!(fake.borrow().calls.iter().any(|c| c == "exec id-1 id"));
 
-        assert_eq!(service.cleanup(), ["agent"]);
+        assert_eq!(service.cleanup().removed, ["agent"]);
         assert!(fake.borrow().containers.is_empty());
         assert!(service.list().unwrap().is_empty());
         let op = service
             .destroy(path.to_str().unwrap(), DEFAULT_LOCK_TIMEOUT)
             .unwrap();
         assert!(!op.changed);
+    }
+
+    #[test]
+    fn destroy_waits_for_runtime_name_and_removes_by_id() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        let lock =
+            state::lock_runtime_name(&service.runtime_lock_root, "dev", Duration::ZERO).unwrap();
+        let error = service
+            .destroy(path.to_str().unwrap(), Duration::ZERO)
+            .unwrap_err();
+        assert!(error.to_string().contains("runtime name lock"));
+        assert!(fake.borrow().containers.contains_key("dev"));
+        drop(lock);
+        assert!(
+            service
+                .destroy(path.to_str().unwrap(), Duration::ZERO)
+                .unwrap()
+                .changed
+        );
+        assert_eq!(fake.borrow().calls.last().unwrap(), "rm id-1");
     }
 
     #[test]
@@ -1303,6 +1805,13 @@ pub(crate) mod tests {
             .unwrap();
         fake.borrow_mut().installed = "git 2.0\nvim 9.1\nbase 3\n".into();
         assert_eq!(service.export("dev").unwrap(), ["base", "vim"]);
+        assert!(
+            fake.borrow()
+                .calls
+                .last()
+                .unwrap()
+                .starts_with("exec id-1 ")
+        );
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "Image: archlinux\nPackages:\n  - base\n  - git\n  - vim\nRun:\n  - echo hi\n"
@@ -1310,6 +1819,79 @@ pub(crate) mod tests {
         let status = service.status("dev").unwrap();
         assert!(status.install.is_empty());
         assert_eq!(status.applied_packages, ["base", "git", "vim"]);
+    }
+
+    #[test]
+    fn cleanup_reports_stop_failure_without_removing_the_record() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("agent.yaml", "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nMetadata:\n  TTL: 0\nRuntime:\n  Image: alpine\n");
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        fake.borrow_mut().fail_stop = true;
+        let report = service.cleanup();
+        assert!(report.removed.is_empty());
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("stop failed"))
+        );
+        assert_eq!(fake.borrow().calls.last().unwrap(), "stop id-1");
+        assert!(ProjectStore::new(&path).load().unwrap().is_some());
+    }
+
+    #[test]
+    fn cleanup_removes_recorded_box_after_manifest_edits() {
+        let sandbox = Sandbox::new();
+        let body = "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nMetadata:\n  TTL: 0\nRuntime:\n  Image: alpine\n";
+        let (service, fake) = service();
+        for (name, edited) in [
+            ("invalid", "invalid manifest"),
+            ("renamed", "Name: different\nImage: archlinux\n"),
+        ] {
+            let path = sandbox.manifest(&format!("{name}.yaml"), body);
+            service
+                .ensure(arg(&path), EnsureOptions::default())
+                .unwrap();
+            std::fs::write(&path, edited).unwrap();
+            let report = service.cleanup_in(sandbox.dir.path());
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            assert_eq!(report.removed, [name]);
+            assert!(!fake.borrow().containers.contains_key(name));
+            assert!(ProjectStore::new(&path).load().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn cleanup_rechecks_expiry_and_scope_after_discovery() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest("agent.yaml", "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nMetadata:\n  TTL: 0\nRuntime:\n  Image: alpine\n");
+        let (service, fake) = service();
+        let store = ProjectStore::new(&path);
+        for renew in [true, false] {
+            service
+                .ensure(arg(&path), EnsureOptions::default())
+                .unwrap();
+            let first = std::cell::Cell::new(true);
+            let report = service.cleanup_where(|record| {
+                if first.replace(false) {
+                    let _lock = store.lock(Duration::ZERO).unwrap();
+                    let mut updated = store.load().unwrap().unwrap();
+                    if renew {
+                        updated.expires_at = None;
+                    } else {
+                        updated.security_profile = Profile::Default;
+                    }
+                    store.save(&mut updated).unwrap();
+                }
+                record.security_profile == Profile::Agent
+            });
+            assert!(report.removed.is_empty() && report.errors.is_empty());
+            assert!(fake.borrow().containers.contains_key("agent"));
+            assert!(store.load().unwrap().is_some());
+        }
     }
 
     #[test]
@@ -1333,9 +1915,9 @@ pub(crate) mod tests {
         service
             .ensure(arg(&foreign), EnsureOptions::default())
             .unwrap();
-        assert_eq!(service.cleanup_in(sandbox.dir.path()), ["inside"]);
+        assert_eq!(service.cleanup_in(sandbox.dir.path()).removed, ["inside"]);
         assert!(!fake.borrow().containers.contains_key("inside"));
         assert!(fake.borrow().containers.contains_key("foreign"));
-        assert_eq!(service.cleanup(), ["foreign"]);
+        assert_eq!(service.cleanup().removed, ["foreign"]);
     }
 }

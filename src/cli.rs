@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::config::{Profile, StringMap};
+use crate::config::StringMap;
 use crate::doctor;
 use crate::init::{self, AgentLang, BoxKind, InitOptions};
 use crate::logging::{err, log, print, set_color_enabled, set_progress_enabled, warn, warn_stderr};
@@ -673,33 +673,36 @@ fn run(service: &Service, command: Command, out: &Output) -> Result<u8> {
             return Ok(if report.ok { 0 } else { 1 });
         }
         Command::Cleanup => {
-            let removed = service.cleanup();
-            out.show(&json!({ "removed": &removed }), || {
-                print(&render_cleanup(&removed));
-            })?;
+            let report = service.cleanup();
+            let failed = !report.errors.is_empty();
+            if out.json {
+                let error = failed.then(|| {
+                    (
+                        "operation_failed",
+                        "cleanup did not complete; see data.errors".into(),
+                    )
+                });
+                print(&envelope(
+                    out.command,
+                    serde_json::to_value(&report)?,
+                    error,
+                ));
+            } else {
+                if !failed || !report.removed.is_empty() {
+                    print(&render_cleanup(&report.removed));
+                }
+                for failure in &report.errors {
+                    warn_stderr(failure);
+                }
+            }
+            return Ok(u8::from(failed));
         }
     }
     Ok(0)
 }
 
 fn enter(service: &Service, target: &str) -> Result<u8> {
-    let manifest = service.load(Some(target))?;
-    if manifest.profile() == Profile::Agent {
-        bail!("interactive enter is disabled for agent-profile containers; use 'zaribox exec'");
-    }
-    let backend = service.backend();
-    if !backend.runtime_present() {
-        bail!("{} is not installed or not in PATH", backend.name());
-    }
-    let name = &manifest.name;
-    if !backend.container_exists(name)? {
-        warn(&format!(
-            "Container '{name}' does not exist; run 'zaribox create' first."
-        ));
-        return Ok(1);
-    }
-    log(&format!("Entering '{name}'..."));
-    let code = backend.enter(name).context("enter failed")?;
+    let code = service.enter(target)?;
     Ok(u8::try_from(code).unwrap_or(1))
 }
 
@@ -778,6 +781,18 @@ mod tests {
     #[test]
     fn cli_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn interactive_enter_uses_the_verified_id() {
+        let sandbox = crate::service::tests::Sandbox::new();
+        let path = sandbox.manifest("dev.yaml", "Image: archlinux\n");
+        let (service, fake) = crate::service::tests::service();
+        service
+            .ensure(path.to_str(), EnsureOptions::default())
+            .unwrap();
+        assert_eq!(enter(&service, path.to_str().unwrap()).unwrap(), 0);
+        assert_eq!(fake.borrow().calls.last().unwrap(), "enter id-1");
     }
 
     #[test]

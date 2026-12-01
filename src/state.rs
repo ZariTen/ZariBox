@@ -8,10 +8,13 @@
 //! locks/<project-id>.lock            advisory lock file
 //! sessions/<operation-id>.json       in-flight operation lease
 //! ```
+//! Mutators acquire the project lock first, then the runtime-name lock, and
+//! hold both through rollback. Runtime locks are outside the configurable state
+//! root so projects with different state directories share the same name lock.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -279,31 +282,11 @@ impl ProjectStore {
     }
 
     pub fn lock(&self, timeout: Duration) -> Result<ProjectLock> {
-        if let Some(dir) = self.lock_path.parent() {
-            std::fs::create_dir_all(dir)
-                .with_context(|| format!("cannot create {}", dir.display()))?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.lock_path)
-            .with_context(|| format!("cannot open {}", self.lock_path.display()))?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(ProjectLock { _file: file }),
-                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(TryLockError::WouldBlock) => {
-                    bail!("timed out waiting for project lock {}", self.project_id)
-                }
-                Err(TryLockError::Error(error)) => {
-                    return Err(error)
-                        .with_context(|| format!("cannot lock {}", self.lock_path.display()));
-                }
-            }
-        }
+        lock_file(
+            &self.lock_path,
+            timeout,
+            &format!("project lock {}", self.project_id),
+        )
     }
 
     /// Record an in-flight operation; the lease is removed when dropped.
@@ -320,6 +303,47 @@ impl ProjectStore {
         let path = sessions_dir(&self.root).join(format!("{operation_id}.json"));
         atomic_write(&path, &(serde_json::to_string_pretty(&record)? + "\n"))?;
         Ok(Session { path })
+    }
+}
+
+pub(crate) fn runtime_lock_root() -> PathBuf {
+    paths::env_nonempty("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .unwrap_or_else(|| paths::home_dir().join(".local/state"))
+        .join("zaribox/runtime-locks")
+}
+
+pub(crate) fn lock_runtime_name(root: &Path, name: &str, timeout: Duration) -> Result<ProjectLock> {
+    let path = root.join(format!("{}.lock", sha256_hex(name)));
+    lock_file(&path, timeout, &format!("runtime name lock '{name}'"))
+}
+
+fn lock_file(path: &Path, timeout: Duration, description: &str) -> Result<ProjectLock> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(ProjectLock { _file: file }),
+            Err(TryLockError::WouldBlock) => {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    bail!("timed out waiting for {description}");
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+            Err(TryLockError::Error(error)) => {
+                return Err(error).with_context(|| format!("cannot lock {}", path.display()));
+            }
+        }
     }
 }
 

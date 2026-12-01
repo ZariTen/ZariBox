@@ -190,7 +190,8 @@ const TOOLS: &[ToolSpec] = &[
         description: "Remove expired AgentBoxes whose manifests lie under ZARIBOX_MCP_ROOT, and \
             clear stale operation leases. Matches CLI `zaribox cleanup` but never touches boxes \
             outside the project root or desktop profiles. Preserves dedicated home directories. \
-            Returns `{ \"removed\": [names_or_lease_ids...] }` (empty when nothing was due).",
+            Returns `{ \"removed\": [names_or_lease_ids...] }` (empty when nothing was due). \
+            Partial failures set isError and include an errors list alongside removed.",
         hints: (false, true, true, false),
         schema: || json!({ "type": "object", "properties": {}, "additionalProperties": false }),
     },
@@ -407,8 +408,7 @@ impl Tools {
             }
             "zaribox_cleanup" => {
                 let _: NoArgs = parse_args(args)?;
-                let removed = self.service.cleanup_in(&self.root);
-                json!({ "removed": removed })
+                serde_json::to_value(self.service.cleanup_in(&self.root))?
             }
             other => bail!("unknown tool: {other}"),
         };
@@ -454,7 +454,7 @@ impl Tools {
             Ok(value) => json!({
                 "content": [{ "type": "text", "text": value.to_string() }],
                 "structuredContent": value,
-                "isError": false,
+                "isError": params.name == "zaribox_cleanup" && value.get("errors").is_some(),
             }),
             Err(error) => json!({
                 "content": [{ "type": "text", "text": format!("{error:#}") }],
@@ -723,6 +723,32 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn cleanup_reports_partial_removal_failure() {
+        let sandbox = Sandbox::new();
+        let (service, fake) = service();
+        let tools = Tools::new(service, Some(sandbox.dir.path().to_path_buf()), None).unwrap();
+        for name in ["blocked", "removed"] {
+            let file = format!("{name}.yaml");
+            sandbox.manifest(&file, "ApiVersion: zaribox.dev/v1\nKind: AgentBox\nMetadata:\n  TTL: 0\nRuntime:\n  Image: alpine\n");
+            let response = call(&tools, "zaribox_create", json!({ "manifest": file }));
+            assert_eq!(response["result"]["isError"], false);
+        }
+        fake.borrow_mut().fail_remove = Some("id-1".into());
+        let response = call(&tools, "zaribox_cleanup", json!({}));
+        let text = error_text(&response);
+        assert!(
+            text.contains("blocked") && text.contains("remove failed"),
+            "{text}"
+        );
+        assert_eq!(
+            response["result"]["structuredContent"]["removed"],
+            json!(["removed"])
+        );
+        assert!(fake.borrow().containers.contains_key("blocked"));
+        assert_eq!(tools.service.list().unwrap()[0].name, "blocked");
     }
 
     #[test]

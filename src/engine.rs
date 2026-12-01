@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -482,8 +483,14 @@ impl CreatePolicy {
         self.profile == Profile::Agent
     }
 
-    /// Defence in depth: the manifest layer already rejects these.
+    /// Protect the managed create transaction from option overrides.
     pub fn validate(&self) -> Result<()> {
+        if let Some(flag) = self.extra_flags.iter().find(|flag| {
+            let option = flag.split('=').next().unwrap_or_default();
+            matches!(option, "--name" | "--replace" | "--cidfile")
+        }) {
+            bail!("ExtraFlags cannot override managed create option: {flag}");
+        }
         if self.is_agent() {
             ensure!(
                 self.extra_flags.is_empty(),
@@ -526,6 +533,7 @@ pub struct CreateRequest<'a> {
 pub fn build_create_command(
     request: &CreateRequest<'_>,
     host: &CreateHost<'_>,
+    cidfile: &str,
     graphics: impl FnOnce() -> Result<Vec<String>>,
 ) -> Result<Vec<String>> {
     let CreateRequest {
@@ -535,11 +543,14 @@ pub fn build_create_command(
         home_mount,
         policy,
     } = *request;
+    check_managed_name(name)?;
     policy.validate()?;
     let agent = policy.is_agent();
     let mut args = vec![
         s("podman"),
         s("create"),
+        s("--cidfile"),
+        s(cidfile),
         s("--name"),
         s(name),
         s("--hostname"),
@@ -641,6 +652,22 @@ pub struct ExecOptions {
     pub env: Option<StringMap>,
 }
 
+/// A failed create can still have produced an independently verified runtime ID.
+#[derive(Debug)]
+pub struct CreateFailure {
+    pub error: anyhow::Error,
+    pub created_id: Option<String>,
+}
+
+impl From<anyhow::Error> for CreateFailure {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            created_id: None,
+        }
+    }
+}
+
 /// Operations the service layer needs from a container runtime.
 pub trait Backend {
     fn name(&self) -> &'static str {
@@ -648,7 +675,12 @@ pub trait Backend {
     }
     fn runtime_present(&self) -> bool;
     fn container_exists(&self, name: &str) -> Result<bool>;
-    fn create(&self, request: &CreateRequest<'_>) -> Result<()>;
+    /// Resolve a container to its immutable runtime ID, not an image ID.
+    fn container_id(&self, name: &str) -> Result<Option<String>>;
+    /// Create without starting. Report only an ID known to be from this create,
+    /// including when the runtime fails after producing that identity.
+    fn create(&self, request: &CreateRequest<'_>) -> Result<String, CreateFailure>;
+    fn initialize(&self, id: &str, request: &CreateRequest<'_>) -> Result<()>;
     fn exec(&self, name: &str, command: &[String], options: &ExecOptions) -> Result<Output>;
     fn enter(&self, name: &str) -> Result<i32>;
     fn post_install(&self, name: &str, home_dir: &str) -> Result<()>;
@@ -672,6 +704,37 @@ fn check(output: &Output, context: &str) -> Result<()> {
         "" => bail!("{context} failed (exit status {})", output.exit_code),
         stderr => bail!("{context} failed: {stderr}"),
     }
+}
+
+fn full_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn runtime_id(id: &str) -> bool {
+    full_id(id) && !id.bytes().any(|byte| byte.is_ascii_uppercase())
+}
+
+pub(crate) fn check_managed_name(name: &str) -> Result<()> {
+    ensure!(
+        !full_id(name),
+        "managed container name cannot look like a full Podman container ID"
+    );
+    Ok(())
+}
+
+fn read_cidfile(path: &Path) -> Result<String> {
+    let mut content = String::new();
+    std::fs::File::open(path)
+        .context("Podman did not write its create CID file")?
+        .take(66)
+        .read_to_string(&mut content)
+        .context("cannot read Podman's create CID file")?;
+    let id = content.strip_suffix('\n').unwrap_or(&content);
+    ensure!(
+        runtime_id(id),
+        "Podman's create CID file did not contain a full container ID"
+    );
+    Ok(id.to_string())
 }
 
 fn run_interactive(args: &[String]) -> Result<i32> {
@@ -767,7 +830,71 @@ impl PodmanBackend {
         Ok(output)
     }
 
+    fn id_for_exact_name(&self, name: &str) -> Result<Option<String>> {
+        // In the permitted name alphabet, only '.' is a regex metacharacter.
+        ensure!(
+            crate::config::is_name(name),
+            "invalid container name {name:?}"
+        );
+        let filter = format!("name=^{}$", name.replace('.', r"\."));
+        let output = self.podman(&[
+            "ps",
+            "--all",
+            "--no-trunc",
+            "--filter",
+            &filter,
+            "--format",
+            "{{.ID}}",
+        ])?;
+        ensure!(
+            !output.truncated,
+            "incomplete Podman name lookup for '{name}'"
+        );
+        let id = output.stdout.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            runtime_id(id),
+            "Podman did not return exactly one full ID for '{name}'"
+        );
+        Ok(Some(id.to_owned()))
+    }
+
+    /// A positional reference can resolve an exact name before an ID. Check
+    /// immediately before each use, not just at the service's ownership check.
+    fn check_id_reference(&self, target: &str) -> Result<()> {
+        if full_id(target) {
+            ensure!(
+                self.id_for_exact_name(target)?.is_none(),
+                "ambiguous Podman reference: a container is named '{target}'"
+            );
+        }
+        Ok(())
+    }
+
+    fn lifecycle(&self, verb: &str, options: &[&str], target: &str) -> Result<()> {
+        let mut args = vec![verb];
+        args.extend_from_slice(options);
+        let filter;
+        if full_id(target) {
+            // Remote Podman may re-resolve even the filtered result as a name.
+            self.check_id_reference(target)?;
+            filter = format!("id=^{target}$");
+            args.extend(["--filter", &filter]);
+        } else {
+            args.extend(["--", target]);
+        }
+        self.podman(&args).map(drop)
+    }
+
     fn inspect(&self, name: &str, format: &str) -> Result<Option<String>> {
+        if full_id(name) {
+            self.check_id_reference(name)?;
+            let output = self.podman(&["container", "inspect", "--format", format, "--", name])?;
+            ensure!(!output.truncated, "incomplete Podman inspection for {name}");
+            return Ok(Some(output.stdout.trim().to_string()));
+        }
         let output = self.run(&[s("podman"), s("inspect"), s("--format"), s(format), s(name)])?;
         Ok(output.success().then(|| output.stdout.trim().to_string()))
     }
@@ -801,14 +928,24 @@ impl PodmanBackend {
     /// Start the container (refreshing X credentials) and ensure a machine id.
     pub fn start_with(&self, name: &str, agent: Option<bool>) -> Result<()> {
         if !self.is_agent(name, agent)? {
-            self.graphics().refresh_xauthority(name)?;
+            // Graphics files are keyed by runtime name, not the ID used for Podman mutations.
+            let runtime_name = if full_id(name) {
+                self.inspect(name, "{{.Name}}")?
+                    .context("Podman did not return the container name")?
+                    .trim_start_matches('/')
+                    .to_owned()
+            } else {
+                name.to_owned()
+            };
+            self.graphics().refresh_xauthority(&runtime_name)?;
         }
-        self.podman(&["start", name])?;
+        self.lifecycle("start", &[], name)?;
         let output = self.root_shell(name, MACHINE_ID_SETUP)?;
         check(&output, &format!("initializing the machine id in '{name}'"))
     }
 
     fn root_shell(&self, name: &str, script: &str) -> Result<Output> {
+        self.check_id_reference(name)?;
         self.run(&[
             s("podman"),
             s("exec"),
@@ -850,12 +987,22 @@ impl Backend for PodmanBackend {
         if !self.runtime_present() {
             return Ok(false);
         }
-        Ok(self
-            .run(&[s("podman"), s("container"), s("exists"), s(name)])?
-            .success())
+        let output = self.run(&[s("podman"), s("container"), s("exists"), s("--"), s(name)])?;
+        if output.exit_code == 1 && !output.timed_out {
+            return Ok(false);
+        }
+        check(&output, "podman container exists")?;
+        Ok(true)
     }
 
-    fn create(&self, request: &CreateRequest<'_>) -> Result<()> {
+    fn container_id(&self, name: &str) -> Result<Option<String>> {
+        if !self.runtime_present() {
+            return Ok(None);
+        }
+        self.id_for_exact_name(name)
+    }
+
+    fn create(&self, request: &CreateRequest<'_>) -> Result<String, CreateFailure> {
         let home_dir = request.home_dir.trim_end_matches('/');
         std::fs::create_dir_all(home_dir)
             .with_context(|| format!("cannot create home directory {home_dir}"))?;
@@ -873,7 +1020,16 @@ impl Backend for PodmanBackend {
             home_dir,
             ..*request
         };
-        let args = build_create_command(&request, &host, || {
+        let scratch = tempfile::Builder::new()
+            .prefix("zaribox-create-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .context("cannot create private scratch directory for Podman create")?;
+        let cidfile = scratch.path().join("cid");
+        let cidfile_arg = cidfile
+            .to_str()
+            .context("Podman CID file path is not UTF-8")?;
+        let args = build_create_command(&request, &host, cidfile_arg, || {
             self.graphics().create_args(request.name)
         })?;
         let timeout = request.policy.timeout;
@@ -882,13 +1038,27 @@ impl Backend for PodmanBackend {
             timeout,
             max_output: timeout.map(|_| CREATE_MAX_OUTPUT),
         };
-        check(&(self.runner)(&args, options)?, "podman create")?;
+        let result =
+            (self.runner)(&args, options).and_then(|output| check(&output, "podman create"));
+        // Podman writes the CID file after creating the container. It can be
+        // missing or incomplete even after creation (e.g. a write error or kill).
+        let id = read_cidfile(&cidfile);
+        match (result, id) {
+            (Ok(()), id) => Ok(id?),
+            (Err(error), Ok(id)) => Err(CreateFailure {
+                error,
+                created_id: Some(id),
+            }),
+            (Err(error), Err(_)) => Err(error.into()),
+        }
+    }
 
+    fn initialize(&self, id: &str, request: &CreateRequest<'_>) -> Result<()> {
         let agent = request.policy.is_agent();
-        self.agent_cache.borrow_mut().insert(s(request.name), agent);
-        self.start_with(request.name, Some(agent))?;
+        self.agent_cache.borrow_mut().insert(s(id), agent);
+        self.start_with(id, Some(agent))?;
         if !(agent && request.policy.read_only_root) {
-            self.ensure_user(request.name, home_dir, !agent)?;
+            self.ensure_user(id, request.home_dir.trim_end_matches('/'), !agent)?;
         }
         Ok(())
     }
@@ -915,6 +1085,7 @@ impl Backend for PodmanBackend {
             interactive: false,
         }
         .build()?;
+        self.check_id_reference(name)?;
         let output = (self.runner)(
             &args,
             RunOptions {
@@ -961,6 +1132,7 @@ impl Backend for PodmanBackend {
             interactive: true,
         }
         .build()?;
+        self.check_id_reference(name)?;
         (self.interactive)(&args)
     }
 
@@ -980,15 +1152,17 @@ impl Backend for PodmanBackend {
     }
 
     fn stop(&self, name: &str) -> Result<()> {
-        self.podman(&["stop", name]).map(drop)
+        self.lifecycle("stop", &[], name)
     }
 
     fn remove(&self, name: &str) -> Result<()> {
-        self.podman(&["rm", "-f", name]).map(drop)
+        self.lifecycle("rm", &["--force"], name)
     }
 
     fn rename(&self, name: &str, new_name: &str) -> Result<()> {
-        self.podman(&["rename", name, new_name])?;
+        check_managed_name(new_name)?;
+        self.check_id_reference(name)?;
+        self.podman(&["rename", "--", name, new_name])?;
         let home = self.home_cache.borrow_mut().remove(name);
         if let Some(home) = home {
             self.home_cache.borrow_mut().insert(s(new_name), home);
@@ -1103,6 +1277,23 @@ mod tests {
         Output::default()
     }
 
+    const CREATED_ID: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn create_response(args: &[String]) -> Output {
+        let stdout = match args[1].as_str() {
+            "create" => {
+                std::fs::write(after(args, "--cidfile"), CREATED_ID).unwrap();
+                ""
+            }
+            "container" => "box",
+            _ => "",
+        };
+        Output {
+            stdout: stdout.into(),
+            ..Output::default()
+        }
+    }
+
     fn volumes(args: &[String]) -> Vec<String> {
         args.windows(2)
             .filter(|w| w[0] == "--volume")
@@ -1189,23 +1380,148 @@ mod tests {
     }
 
     #[test]
+    fn runtime_name_lookup_does_not_accept_an_id_alias() {
+        let h = Harness::new(&[], |args| {
+            let stdout = match args[1].as_str() {
+                "ps" if after(args, "--filter") == r"name=^box\.dev$" => CREATED_ID,
+                "ps" => "",
+                _ => panic!("name lookup must not pass names as positional Podman references"),
+            };
+            Output {
+                stdout: stdout.into(),
+                ..Output::default()
+            }
+        });
+        assert_eq!(
+            h.backend.container_id("box.dev").unwrap().as_deref(),
+            Some(CREATED_ID)
+        );
+        assert_eq!(h.backend.container_id("0123456789ab").unwrap(), None);
+    }
+
+    #[test]
+    fn stable_id_lifecycle_uses_anchored_selectors() {
+        let h = Harness::new(&[], |args| Output {
+            stdout: if args[1] == "ps" { "" } else { CREATED_ID }.into(),
+            ..Output::default()
+        });
+        h.backend.start_with(CREATED_ID, Some(true)).unwrap();
+        h.backend.stop(CREATED_ID).unwrap();
+        h.backend.remove(CREATED_ID).unwrap();
+        let filter = format!("id=^{CREATED_ID}$");
+        for (verb, options) in [
+            ("start", &[][..]),
+            ("stop", &[][..]),
+            ("rm", &["--force"][..]),
+        ] {
+            let mut expected = v(&["podman", verb]);
+            expected.extend(v(options));
+            expected.extend(v(&["--filter", &filter]));
+            assert_eq!(h.find(&["podman", verb]), expected);
+        }
+    }
+
+    #[test]
+    fn stable_id_operations_refuse_ambiguous_positional_references() {
+        let h = Harness::new(&[], |args| Output {
+            stdout: if args[1] == "ps" { CREATED_ID } else { "" }.into(),
+            ..Output::default()
+        });
+        for error in [
+            h.backend.rename(CREATED_ID, "backup").unwrap_err(),
+            h.backend.label(CREATED_ID, LABEL_MANAGED).unwrap_err(),
+            h.backend.root_shell(CREATED_ID, "true").unwrap_err(),
+            h.backend.remove(CREATED_ID).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("ambiguous"), "{error:#}");
+        }
+        assert!(h.log.borrow().iter().all(|args| args[1] == "ps"));
+        let selector = format!("name=^{CREATED_ID}$");
+        assert_eq!(after(&h.find(&["podman", "ps"]), "--filter"), selector);
+    }
+
+    #[test]
+    fn create_uses_private_cidfile_instead_of_stdout() {
+        let h = Harness::new(&[], |args| {
+            if let Some(i) = args.iter().position(|arg| arg == "--cidfile") {
+                let cidfile = Path::new(&args[i + 1]);
+                assert!(!cidfile.exists());
+                assert_eq!(
+                    cidfile
+                        .parent()
+                        .unwrap()
+                        .metadata()
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o700
+                );
+                std::fs::write(cidfile, CREATED_ID).unwrap();
+            }
+            Output {
+                stdout: "unrelated create output".into(),
+                truncated: true,
+                ..Output::default()
+            }
+        });
+        let home = h.path("home");
+        let request = CreateRequest {
+            name: "box",
+            image: "img",
+            home_dir: home.to_str().unwrap(),
+            home_mount: false,
+            policy: &CreatePolicy::default(),
+        };
+        assert_eq!(h.backend.create(&request).unwrap(), CREATED_ID);
+        let cidfile = after(&h.find(&["podman", "create"]), "--cidfile");
+        assert!(!Path::new(&cidfile).parent().unwrap().exists());
+    }
+
+    #[test]
+    fn create_rejects_flags_that_bypass_runtime_name_ownership() {
+        for flags in [
+            v(&["--replace"]),
+            v(&["--replace=true"]),
+            v(&["--name", "other"]),
+            v(&["--name=other"]),
+            v(&["--cidfile", "other"]),
+            v(&["--cidfile=other"]),
+        ] {
+            let policy = CreatePolicy {
+                extra_flags: flags,
+                ..CreatePolicy::default()
+            };
+            assert!(policy.validate().is_err(), "{:?}", policy.extra_flags);
+        }
+    }
+
+    #[test]
     fn desktop_create_mounts_home_and_x11() {
-        let h = Harness::new(&[("DISPLAY", ":0"), ("XAUTHORITY", "{root}/cookie")], ok);
+        let h = Harness::new(
+            &[("DISPLAY", ":0"), ("XAUTHORITY", "{root}/cookie")],
+            create_response,
+        );
         std::fs::write(h.path("cookie"), "cookie").unwrap();
         std::fs::create_dir_all(h.path("x11")).unwrap();
         let home = h.path("box-home").display().to_string();
-        h.backend
-            .create(&CreateRequest {
-                name: "box",
-                image: "archlinux",
-                home_dir: &home,
-                home_mount: true,
-                policy: &CreatePolicy {
-                    extra_flags: v(&["--device", "/dev/fuse"]),
-                    ..CreatePolicy::default()
-                },
-            })
-            .unwrap();
+        let request = CreateRequest {
+            name: "box",
+            image: "archlinux",
+            home_dir: &home,
+            home_mount: true,
+            policy: &CreatePolicy {
+                extra_flags: v(&["--device", "/dev/fuse"]),
+                ..CreatePolicy::default()
+            },
+        };
+        let id = h.backend.create(&request).unwrap();
+        assert_eq!(id, CREATED_ID);
+        h.backend.initialize(&id, &request).unwrap();
+        assert_eq!(
+            after(&h.find(&["podman", "start"]), "--filter"),
+            format!("id=^{CREATED_ID}$")
+        );
         let create = h.find(&["podman", "create"]);
         let mounts = volumes(&create);
         let host_home = h.path("host-home").display().to_string();
@@ -1233,7 +1549,7 @@ mod tests {
 
     #[test]
     fn agent_create_is_isolated() {
-        let h = Harness::new(&[("DISPLAY", ":0")], ok);
+        let h = Harness::new(&[("DISPLAY", ":0")], create_response);
         let policy = CreatePolicy {
             profile: Profile::Agent,
             network: Network::None,
@@ -1254,15 +1570,15 @@ mod tests {
             ..CreatePolicy::default()
         };
         let home = h.path("home").display().to_string();
-        h.backend
-            .create(&CreateRequest {
-                name: "agent",
-                image: "img",
-                home_dir: &home,
-                home_mount: false,
-                policy: &policy,
-            })
-            .unwrap();
+        let request = CreateRequest {
+            name: "agent",
+            image: "img",
+            home_dir: &home,
+            home_mount: false,
+            policy: &policy,
+        };
+        let id = h.backend.create(&request).unwrap();
+        h.backend.initialize(&id, &request).unwrap();
         let create = h.find(&["podman", "create"]);
         assert_eq!(after(&create, "--network"), "none");
         assert_eq!(after(&create, "--ipc"), "private");

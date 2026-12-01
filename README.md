@@ -116,6 +116,29 @@ It can't touch DevBoxes, open shells or run anything as root. Setup for Cursor a
 
 Run `zaribox COMMAND --help` for details.
 
+ZariBox takes the project lock first and then the Podman runtime-name lock for
+operations that change or start containers. The name lock is shared by projects
+using the same `$XDG_RUNTIME_DIR/zaribox/runtime-locks` directory (or
+`~/.local/state/zaribox/runtime-locks` without `XDG_RUNTIME_DIR`), even if their
+state directories differ. An interactive shell holds both locks until it exits.
+These are advisory locks. Do not mutate the same Podman runtime directly while
+ZariBox is operating: its locks cannot stop external creates, renames, or
+removals between a reference check and a Podman command.
+
+Reconciliation and removal require both the ZariBox managed label and a matching
+project label. Older containers without a project label are not adopted or
+replaced automatically. Names that look like full Podman IDs (64 hex digits)
+are reserved. ZariBox refuses to act on an ID shadowed by an exact Podman name.
+`ExtraFlags` cannot override `--name`, `--replace`, or `--cidfile`. If a failed
+create leaves no valid Podman CID file, ZariBox cannot safely remove a possible
+leftover; it will not guess from command output or the requested name.
+
+`cleanup` uses the saved expiration and container name, even if the manifest
+has changed or is no longer readable. It continues after individual failures,
+then exits nonzero if any pending removal failed. JSON keeps `data.removed` and
+adds `data.errors` on failure; MCP reports the same lists in `structuredContent`
+and sets `isError` on failure.
+
 ## More
 
 - [Manifest reference](docs/manifest.md): every field and the AgentBox safety rules.
