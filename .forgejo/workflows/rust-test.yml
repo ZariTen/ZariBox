@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "examples/**"
       - Cargo.toml
       - Cargo.lock
       - .forgejo/workflows/rust-test.yml
@@ -12,6 +13,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "examples/**"
       - Cargo.toml
       - Cargo.lock
       - .forgejo/workflows/rust-test.yml

@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "examples/**"
       - Cargo.toml
       - Cargo.lock
       - flake.nix
@@ -14,6 +15,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "examples/**"
       - Cargo.toml
       - Cargo.lock
       - flake.nix
