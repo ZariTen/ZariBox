@@ -8,7 +8,7 @@ ZariBox creates and updates [Podman](https://podman.io/) containers from YAML. U
 
 Install Podman and make sure `podman` is on your `PATH`. AgentBoxes use rootless Podman.
 
-- Debian 13 / Fedora 44–45 (x86-64): download the matching package from [GitHub Releases](https://github.com/ZariTen/ZariBox/releases). Use `sudo apt install ./zaribox_*.deb` or `sudo dnf install ./zaribox-*.rpm` in the download directory. These packages install Podman as a dependency and include `zaribox-mcp`.
+- Debian 13 / Fedora 45 (x86-64): download the matching package from [GitHub Releases](https://github.com/ZariTen/ZariBox/releases). Use `sudo apt install ./zaribox_*.deb` or `sudo dnf install ./zaribox-*.rpm` in the download directory. These packages install Podman as a dependency and include `zaribox-mcp`.
 - Nix: `nix profile install github:ZariTen/ZariBox`
 - Cargo (Rust 1.89+): `cargo install --locked --git https://github.com/ZariTen/ZariBox.git`
 - From a clone: `./install.sh install` installs into `~/.local/bin`.

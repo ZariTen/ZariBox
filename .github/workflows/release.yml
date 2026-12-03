@@ -41,8 +41,8 @@ jobs:
             build_image: docker.io/library/rust:1.96-trixie
             test_images: 'docker.io/library/debian:13'
           - format: rpm
-            build_image: registry.fedoraproject.org/fedora:44
-            test_images: 'registry.fedoraproject.org/fedora:44 registry.fedoraproject.org/fedora:45'
+            build_image: registry.fedoraproject.org/fedora:45
+            test_images: 'registry.fedoraproject.org/fedora:45'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
