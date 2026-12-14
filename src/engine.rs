@@ -985,7 +985,6 @@ pub struct PodmanBackend {
     runtime_override: Option<bool>,
     #[cfg(test)]
     user_override: Option<HostUser>,
-    runtime_seen: Cell<Option<bool>>,
     exec_deadline: Cell<Option<process::Deadline>>,
     home_cache: RefCell<HashMap<String, String>>,
     agent_cache: RefCell<HashMap<String, bool>>,
@@ -1007,7 +1006,6 @@ impl PodmanBackend {
             runtime_override: None,
             #[cfg(test)]
             user_override: None,
-            runtime_seen: Cell::new(None),
             exec_deadline: Cell::new(None),
             home_cache: RefCell::default(),
             agent_cache: RefCell::default(),
@@ -1235,13 +1233,8 @@ impl Backend for PodmanBackend {
     }
 
     fn runtime_present(&self) -> bool {
-        if let Some(present) = self.runtime_override {
-            return present;
-        }
-        *self
-            .runtime_seen
-            .get()
-            .get_or_insert_with(|| process::command_exists("podman"))
+        self.runtime_override
+            .unwrap_or_else(|| process::command_exists("podman"))
     }
 
     fn container_exists(&self, name: &str) -> Result<bool> {

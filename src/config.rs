@@ -108,13 +108,11 @@ pub struct Resources {
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+#[serde(default, deny_unknown_fields, rename_all = "PascalCase")]
 pub struct Security {
     pub network: Option<Network>,
     pub profile: Option<ProfileName>,
-    #[serde(default)]
     pub privileged: bool,
-    #[serde(default)]
     pub read_only_root_filesystem: bool,
 }
 
@@ -183,19 +181,14 @@ fn effective_profile(kind: Option<Kind>, name: Option<ProfileName>) -> Profile {
 // Raw YAML schema
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+#[serde(default, deny_unknown_fields, rename_all = "PascalCase")]
 struct RawManifest {
     api_version: Option<String>,
     kind: Option<Kind>,
-    #[serde(default)]
     metadata: RawMetadata,
-    #[serde(default)]
     workspace: RawWorkspace,
-    #[serde(default)]
     runtime: RawRuntime,
-    #[serde(default)]
     resources: Resources,
-    #[serde(default)]
     security: Security,
     // Flat desktop-box fields.
     name: Option<String>,
@@ -229,14 +222,12 @@ impl RawManifest {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+#[serde(default, deny_unknown_fields, rename_all = "PascalCase")]
 struct RawMetadata {
     name: Option<String>,
     #[serde(rename = "TTL")]
     ttl: Option<RawTtl>,
-    #[serde(default)]
     labels: StringMap,
-    #[serde(default)]
     annotations: StringMap,
 }
 
@@ -248,21 +239,19 @@ enum RawTtl {
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+#[serde(default, deny_unknown_fields, rename_all = "PascalCase")]
 struct RawWorkspace {
     home_dir: Option<String>,
     home_mount: Option<bool>,
-    #[serde(default)]
     mounts: Vec<Mount>,
 }
 
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "PascalCase")]
+#[serde(default, deny_unknown_fields, rename_all = "PascalCase")]
 struct RawRuntime {
     image: Option<String>,
     packages: Option<Vec<String>>,
     run: Option<Vec<String>>,
-    #[serde(default)]
     env: StringMap,
     workdir: Option<String>,
 }
@@ -362,14 +351,9 @@ pub fn find_manifest(arg: Option<&str>) -> Result<PathBuf> {
         ),
         [only] => Ok(only.clone()),
         many => {
-            let names: Vec<String> = many
+            let names: Vec<_> = many
                 .iter()
-                .map(|p| {
-                    p.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                })
+                .map(|p| p.file_name().unwrap_or_default().to_string_lossy())
                 .collect();
             bail!(
                 "Multiple YAML files found; pass one explicitly. Found: {}",

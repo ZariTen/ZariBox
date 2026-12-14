@@ -22,21 +22,12 @@ pub enum Status {
 }
 
 impl Status {
-    fn tag(self) -> &'static str {
+    fn badge(self) -> (&'static str, &'static str) {
         match self {
-            Self::Pass => "[ok]",
-            Self::Fail => "[fail]",
-            Self::Warn => "[warn]",
-            Self::Info => "[info]",
-        }
-    }
-
-    fn color(self) -> &'static str {
-        match self {
-            Self::Pass => logging::GRN,
-            Self::Fail => logging::RED,
-            Self::Warn => logging::YLW,
-            Self::Info => logging::BLU,
+            Self::Pass => ("[ok]", logging::GRN),
+            Self::Fail => ("[fail]", logging::RED),
+            Self::Warn => ("[warn]", logging::YLW),
+            Self::Info => ("[info]", logging::BLU),
         }
     }
 }
@@ -64,40 +55,18 @@ pub struct Check {
 }
 
 impl Check {
-    fn pass(id: &'static str, message: impl Into<String>) -> Self {
+    fn new(id: &'static str, status: Status, message: impl Into<String>) -> Self {
         Self {
             id,
-            status: Status::Pass,
+            status,
             message: message.into(),
             hint: None,
         }
     }
 
-    fn fail(id: &'static str, message: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self {
-            id,
-            status: Status::Fail,
-            message: message.into(),
-            hint: Some(hint.into()),
-        }
-    }
-
-    fn warn(id: &'static str, message: impl Into<String>, hint: impl Into<String>) -> Self {
-        Self {
-            id,
-            status: Status::Warn,
-            message: message.into(),
-            hint: Some(hint.into()),
-        }
-    }
-
-    fn info(id: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            id,
-            status: Status::Info,
-            message: message.into(),
-            hint: None,
-        }
+    fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
     }
 }
 
@@ -171,35 +140,26 @@ pub fn run_with(hooks: &Hooks) -> Report {
 
 fn check_podman_path(exists: &dyn Fn() -> bool) -> Check {
     if exists() {
-        Check::pass("podman_path", "podman is on PATH")
+        Check::new("podman_path", Status::Pass, "podman is on PATH")
     } else {
-        Check::fail(
-            "podman_path",
-            "podman was not found on PATH",
-            "Install Podman and ensure `podman` is available in this shell's PATH",
-        )
+        Check::new("podman_path", Status::Fail, "podman was not found on PATH")
+            .with_hint("Install Podman and ensure `podman` is available in this shell's PATH")
     }
 }
 
 fn check_podman_usable(info: Option<&Result<PodmanInfo, String>>) -> Check {
+    let id = "podman_info";
     match info {
-        None => Check::fail(
-            "podman_info",
-            "skipped podman info because podman is missing",
-            "Install Podman, then re-run `zaribox doctor`",
-        ),
+        None => Check::new(id, Status::Fail, "skipped podman info because podman is missing")
+            .with_hint("Install Podman, then re-run `zaribox doctor`"),
         Some(Ok(info)) => {
             let version = info.version.as_deref().unwrap_or("unknown");
-            Check::pass(
-                "podman_info",
-                format!("podman info succeeded (version {version})"),
-            )
+            Check::new(id, Status::Pass, format!("podman info succeeded (version {version})"))
         }
-        Some(Err(error)) => Check::fail(
-            "podman_info",
-            format!("podman info failed: {error}"),
-            "Run `podman info` manually and fix any socket, permission, or service errors it reports",
-        ),
+        Some(Err(error)) => Check::new(id, Status::Fail, format!("podman info failed: {error}"))
+            .with_hint(
+                "Run `podman info` manually and fix any socket, permission, or service errors it reports",
+            ),
     }
 }
 
@@ -207,20 +167,30 @@ fn check_rootless(uid: &dyn Fn() -> u32, info: Option<&Result<PodmanInfo, String
     let uid = uid();
     let podman_rootless = info.and_then(|r| r.as_ref().ok()).and_then(|i| i.rootless);
     if uid == 0 {
-        return Check::warn(
+        return Check::new(
             "rootless",
+            Status::Warn,
             "running as uid 0 (root); ZariBox prefers rootless Podman",
-            "Run as a normal user so AgentBox keep-id / rootless defaults apply",
-        );
+        )
+        .with_hint("Run as a normal user so AgentBox keep-id / rootless defaults apply");
     }
     match podman_rootless {
-        Some(true) => Check::pass("rootless", format!("rootless Podman ready (uid {uid})")),
-        Some(false) => Check::warn(
+        Some(true) => Check::new(
             "rootless",
-            format!("Podman reports rootful mode while host uid is {uid}"),
-            "Prefer a rootless Podman installation for AgentBox isolation",
+            Status::Pass,
+            format!("rootless Podman ready (uid {uid})"),
         ),
-        None => Check::pass("rootless", format!("host uid {uid} (rootless expected)")),
+        Some(false) => Check::new(
+            "rootless",
+            Status::Warn,
+            format!("Podman reports rootful mode while host uid is {uid}"),
+        )
+        .with_hint("Prefer a rootless Podman installation for AgentBox isolation"),
+        None => Check::new(
+            "rootless",
+            Status::Pass,
+            format!("host uid {uid} (rootless expected)"),
+        ),
     }
 }
 
@@ -230,72 +200,81 @@ fn check_cgroup(cgroup_fs: &dyn Fn() -> bool, info: Option<&Result<PodmanInfo, S
         .and_then(|i| i.cgroup_manager.clone());
     if let Some(manager) = manager {
         if manager.is_empty() || manager.eq_ignore_ascii_case("none") {
-            return Check::warn(
+            return Check::new(
                 "cgroup",
+                Status::Warn,
                 format!("Podman cgroup manager is {manager:?}"),
+            )
+            .with_hint(
                 "Enable cgroup v2 (unified hierarchy) so resource limits apply inside boxes",
             );
         }
-        return Check::pass("cgroup", format!("cgroup manager: {manager}"));
+        return Check::new("cgroup", Status::Pass, format!("cgroup manager: {manager}"));
     }
     if cgroup_fs() {
-        Check::pass("cgroup", "/sys/fs/cgroup is present")
+        Check::new("cgroup", Status::Pass, "/sys/fs/cgroup is present")
     } else {
-        Check::warn(
+        Check::new(
             "cgroup",
+            Status::Warn,
             "/sys/fs/cgroup is missing; resource limits may not apply",
-            "Use a kernel/distro with cgroup v2 mounted at /sys/fs/cgroup",
         )
+        .with_hint("Use a kernel/distro with cgroup v2 mounted at /sys/fs/cgroup")
     }
 }
 
 fn check_state_dir(root: &Path) -> Check {
     match ensure_writable_dir(root) {
-        Ok(()) => Check::pass(
+        Ok(()) => Check::new(
             "state_dir",
+            Status::Pass,
             format!("state directory is writable ({})", root.display()),
         ),
-        Err(error) => Check::fail(
+        Err(error) => Check::new(
             "state_dir",
+            Status::Fail,
             format!(
                 "state directory is not writable ({}): {error}",
                 root.display()
             ),
+        )
+        .with_hint(
             "Fix permissions on the state path, or set ZARIBOX_STATE_HOME to a writable directory",
         ),
     }
 }
 
 fn check_mcp_root(raw: Option<String>) -> Check {
-    match raw {
-        None => Check::info(
-            "mcp_root",
+    let id = "mcp_root";
+    let Some(value) = raw else {
+        return Check::new(
+            id,
+            Status::Info,
             "ZARIBOX_MCP_ROOT is unset (ok for desktop CLI use; required for zaribox-mcp)",
-        ),
-        Some(value) => {
-            let path = paths::canonical(paths::expand(&value));
-            if path.is_dir() {
-                Check::pass(
-                    "mcp_root",
-                    format!("ZARIBOX_MCP_ROOT is a directory ({})", path.display()),
-                )
-            } else if path.exists() {
-                Check::fail(
-                    "mcp_root",
-                    format!(
-                        "ZARIBOX_MCP_ROOT exists but is not a directory ({})",
-                        path.display()
-                    ),
-                    "Point ZARIBOX_MCP_ROOT at the project directory you want zaribox-mcp to manage",
-                )
-            } else {
-                Check::fail(
-                    "mcp_root",
-                    format!("ZARIBOX_MCP_ROOT does not exist ({})", path.display()),
-                    "Create the project directory or export ZARIBOX_MCP_ROOT to an existing path",
-                )
-            }
-        }
+        );
+    };
+    let path = paths::canonical(paths::expand(&value));
+    let display = path.display();
+    if path.is_dir() {
+        Check::new(
+            id,
+            Status::Pass,
+            format!("ZARIBOX_MCP_ROOT is a directory ({display})"),
+        )
+    } else if path.exists() {
+        Check::new(
+            id,
+            Status::Fail,
+            format!("ZARIBOX_MCP_ROOT exists but is not a directory ({display})"),
+        )
+        .with_hint("Point ZARIBOX_MCP_ROOT at the project directory you want zaribox-mcp to manage")
+    } else {
+        Check::new(
+            id,
+            Status::Fail,
+            format!("ZARIBOX_MCP_ROOT does not exist ({display})"),
+        )
+        .with_hint("Create the project directory or export ZARIBOX_MCP_ROOT to an existing path")
     }
 }
 
@@ -352,36 +331,20 @@ fn probe_podman_info() -> Result<PodmanInfo, String> {
 /// Human-readable multi-line summary (ANSI colors when stdout is a TTY).
 pub fn render(report: &Report) -> String {
     let colorize = logging::stdout_color();
-    let failed = report
-        .checks
-        .iter()
-        .filter(|c| c.status == Status::Fail)
-        .count();
-    let warned = report
-        .checks
-        .iter()
-        .filter(|c| c.status == Status::Warn)
-        .count();
-
-    let headline = if report.ok && warned == 0 {
-        logging::paint(
-            logging::GRN,
-            "ZariBox doctor -- all checks passed",
-            colorize,
-        )
-    } else if report.ok {
-        logging::paint(
-            logging::YLW,
-            &format!("ZariBox doctor -- passed with {warned} warning(s)"),
-            colorize,
-        )
-    } else {
-        logging::paint(
+    let count = |status| report.checks.iter().filter(|c| c.status == status).count();
+    let failed = count(Status::Fail);
+    let warned = count(Status::Warn);
+    let (color, summary) = if !report.ok {
+        (
             logging::RED,
-            &format!("ZariBox doctor -- {failed} failed, {warned} warning(s)"),
-            colorize,
+            format!("{failed} failed, {warned} warning(s)"),
         )
+    } else if warned > 0 {
+        (logging::YLW, format!("passed with {warned} warning(s)"))
+    } else {
+        (logging::GRN, "all checks passed".to_owned())
     };
+    let headline = logging::paint(color, &format!("ZariBox doctor -- {summary}"), colorize);
 
     let title_width = report
         .checks
@@ -394,8 +357,8 @@ pub fn render(report: &Report) -> String {
     lines.push(headline);
     lines.push(String::new());
     for check in &report.checks {
-        let tag_plain = check.status.tag();
-        let tag = logging::paint(check.status.color(), tag_plain, colorize);
+        let (tag_plain, color) = check.status.badge();
+        let tag = logging::paint(color, tag_plain, colorize);
         let title = check_title(check.id);
         let pad = " ".repeat(title_width.saturating_sub(title.chars().count()));
         // Keep the status column fixed-width on the plain tag so ANSI codes do not

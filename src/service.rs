@@ -75,12 +75,6 @@ pub struct Plan {
     pub rebuild: Option<Rebuild>,
 }
 
-impl Plan {
-    fn has(&self, predicate: impl Fn(&Action) -> bool) -> bool {
-        self.actions.iter().any(|a| predicate(&a.action))
-    }
-}
-
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Rebuild {
     pub reason: RebuildReason,
@@ -222,6 +216,22 @@ pub struct BoxSummary {
     pub image_digest: Option<String>,
     pub security_profile: Profile,
     pub expires_at: Option<f64>,
+}
+
+impl BoxSummary {
+    fn from_record(record: ProjectRecord, exists: bool, running: bool) -> Self {
+        Self {
+            running,
+            exists,
+            project_id: record.project_id,
+            name: record.container_name,
+            config_path: record.config_path,
+            image: record.image,
+            image_digest: record.image_digest,
+            security_profile: record.security_profile,
+            expires_at: record.expires_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -648,10 +658,7 @@ impl Service {
         if !remove.is_empty() {
             actions.push(Action::RemovePackages { packages: remove });
         }
-        let builds = actions
-            .iter()
-            .any(|a| matches!(a, Action::Create { .. } | Action::Recreate { .. }));
-        if builds && !manifest.run.is_empty() {
+        if (id.is_none() || rebuild.is_some()) && !manifest.run.is_empty() {
             actions.push(Action::RunPostInstall {
                 count: manifest.run.len(),
             });
@@ -930,14 +937,11 @@ impl Service {
         }
         let missing = existing.is_none();
         let plan = self.plan_manifest(manifest, &store, existing.as_deref())?;
-        let recreate =
-            plan.has(|a| matches!(a, Action::Recreate { .. })) || (options.recreate && !missing);
-        let force = options.force || options.recreate;
         ensure!(
-            force || !(recreate || plan.requires_force),
+            options.force || options.recreate || !plan.requires_force,
             "plan contains destructive actions; rerun with --force"
         );
-        let needs_create = recreate || missing;
+        let needs_create = missing || options.recreate || plan.rebuild.is_some();
 
         let mut rollback = Rollback::default();
         let result = self.reconcile(
@@ -1302,17 +1306,8 @@ impl Service {
             .into_iter()
             .map(|record| {
                 let exists = self.backend.container_exists(&record.container_name)?;
-                Ok(BoxSummary {
-                    running: exists && self.backend.is_running(&record.container_name)?,
-                    exists,
-                    project_id: record.project_id,
-                    name: record.container_name,
-                    config_path: record.config_path,
-                    image: record.image,
-                    image_digest: record.image_digest,
-                    security_profile: record.security_profile,
-                    expires_at: record.expires_at,
-                })
+                let running = exists && self.backend.is_running(&record.container_name)?;
+                Ok(BoxSummary::from_record(record, exists, running))
             })
             .collect()
     }
@@ -1351,17 +1346,7 @@ impl Service {
             } else {
                 false
             };
-            boxes.push(BoxSummary {
-                running,
-                exists: id.is_some(),
-                project_id: store.project_id,
-                name: record.container_name,
-                config_path: record.config_path,
-                image: record.image,
-                image_digest: record.image_digest,
-                security_profile: record.security_profile,
-                expires_at: record.expires_at,
-            });
+            boxes.push(BoxSummary::from_record(record, id.is_some(), running));
         }
         Ok(boxes)
     }
@@ -2506,7 +2491,11 @@ pub(crate) mod tests {
         let (service, fake) = service();
         fake.borrow_mut().existence_alias = true;
         let plan = service.plan(arg(&path)).unwrap();
-        assert!(plan.has(|action| matches!(action, Action::Create { .. })));
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| matches!(a.action, Action::Create { .. }))
+        );
         assert!(!plan.requires_force);
         let op = service
             .ensure(arg(&path), EnsureOptions::default())

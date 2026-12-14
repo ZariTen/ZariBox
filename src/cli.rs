@@ -6,7 +6,7 @@ use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Result, bail};
-use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -197,25 +197,6 @@ fn parse_env(raw: &str) -> Result<(String, String), String> {
     }
 }
 
-impl Command {
-    fn name(&self) -> &'static str {
-        match self {
-            Self::Init { .. } => "init",
-            Self::Validate { .. } => "validate",
-            Self::Plan { .. } => "plan",
-            Self::Create { .. } => "create",
-            Self::Status { .. } => "status",
-            Self::Exec(_) => "exec",
-            Self::Enter { .. } => "enter",
-            Self::Export { .. } => "export",
-            Self::List => "list",
-            Self::Remove { .. } => "remove",
-            Self::Doctor => "doctor",
-            Self::Cleanup => "cleanup",
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Output
 
@@ -245,26 +226,19 @@ fn envelope(command: &str, data: Value, error: Option<(&'static str, String)>) -
     .expect("envelope serialises")
 }
 
-struct Output {
+struct Output<'a> {
     json: bool,
-    command: &'static str,
+    command: &'a str,
 }
 
-impl Output {
-    /// Machine-readable envelope. Human mode renders each result itself.
-    fn emit(&self, data: impl Serialize) -> Result<()> {
-        let value = serde_json::to_value(data)?;
-        print(&envelope(self.command, value, None));
-        Ok(())
-    }
-
+impl Output<'_> {
     fn show(&self, data: &impl Serialize, human: impl FnOnce()) -> Result<()> {
         if self.json {
-            self.emit(data)
+            print(&envelope(self.command, serde_json::to_value(data)?, None));
         } else {
             human();
-            Ok(())
         }
+        Ok(())
     }
 }
 
@@ -682,14 +656,9 @@ fn run(service: &Service, command: Command, out: &Output) -> Result<u8> {
                 env: args.env.into_iter().collect::<StringMap>(),
             };
             let result = service.exec(&args.target, request)?;
-            let code = result.exit_code;
-            if out.json {
-                out.emit(&result)?;
-            } else {
-                print_exec(&result);
-            }
+            out.show(&result, || print_exec(&result))?;
             // Exit statuses are 0-255; signals are already mapped to 128+n.
-            return Ok(u8::try_from(code).unwrap_or(1));
+            return Ok(u8::try_from(result.exit_code).unwrap_or(1));
         }
         Command::Enter { target } => {
             if out.json {
@@ -764,8 +733,8 @@ pub fn main() -> ExitCode {
         .skip(1)
         .take_while(|a| *a != "--")
         .any(|a| a == "--json");
-    let cli = match Cli::try_parse_from(&args) {
-        Ok(cli) => cli,
+    let matches = match Cli::command().try_get_matches_from(&args) {
+        Ok(matches) => matches,
         Err(error)
             if json_requested
                 && !matches!(
@@ -789,6 +758,7 @@ pub fn main() -> ExitCode {
         Err(error) => error.exit(),
     };
 
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     set_color_enabled(!(cli.no_color || cli.json || std::env::var_os("NO_COLOR").is_some()));
     set_progress_enabled(!cli.json);
     let Some(command) = cli.command else {
@@ -797,7 +767,7 @@ pub fn main() -> ExitCode {
     };
     let out = Output {
         json: cli.json,
-        command: command.name(),
+        command: matches.subcommand_name().expect("parsed a subcommand"),
     };
     let service = Service::default();
     match run(&service, command, &out) {

@@ -26,15 +26,13 @@ impl PackageManager {
             .next()
             .and_then(|last| last.split([':', '@']).next())
             .unwrap_or_default();
-        let prefixes: [(&[&str], Self); 3] = [
-            (&["arch"], Self::Pacman),
-            (&["ubuntu"], Self::Apt),
-            (&["fedora"], Self::Dnf),
-        ];
-        prefixes
-            .into_iter()
-            .find(|(names, _)| names.iter().any(|prefix| name.starts_with(prefix)))
-            .map(|(_, manager)| manager)
+        [
+            ("arch", Self::Pacman),
+            ("ubuntu", Self::Apt),
+            ("fedora", Self::Dnf),
+        ]
+        .into_iter()
+        .find_map(|(prefix, manager)| name.starts_with(prefix).then_some(manager))
     }
 
     fn binary(self) -> &'static str {
