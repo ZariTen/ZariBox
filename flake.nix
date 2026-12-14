@@ -35,6 +35,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./src
+                ./tests
                 ./examples # validated by the test suite
               ];
             };

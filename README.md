@@ -36,7 +36,7 @@ zaribox create agentbox.yaml
 zaribox exec coding-agent -- python --version
 ```
 
-The Python starter uses the network to install packages. For an offline box, use a prebuilt image and follow the [AgentBox network rules](docs/manifest.md#agentbox). The [MCP setup guide](docs/mcp/) shows how to connect Cursor or Claude Desktop to AgentBoxes in one project.
+The Python starter uses the network to install packages. For an offline box, use a prebuilt image and follow the [AgentBox network rules](docs/manifest.md#agentbox). The [MCP setup guide](docs/mcp/) shows how to connect any local MCP client that supports stdio to one project. Start with `zaribox-mcp --read-only` to inspect boxes without granting command execution or lifecycle changes.
 
 ## Updating a box
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use schemars::JsonSchema;
 use serde::Serialize;
 
 use crate::config::{self, Manifest, Profile, StringMap};
@@ -27,7 +28,7 @@ const READ_ONLY_TMPFS: &str = "/tmp:rw,nosuid,nodev,size=256m";
 // ---------------------------------------------------------------------------
 // Results
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Validation {
     pub valid: bool,
     pub config_path: PathBuf,
@@ -37,7 +38,7 @@ pub struct Validation {
     pub security_profile: Profile,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "kind", content = "details", rename_all = "snake_case")]
 pub enum Action {
     Create { image: String },
@@ -53,14 +54,14 @@ impl Action {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
 pub struct PlannedAction {
     #[serde(flatten)]
     pub action: Action,
     pub destructive: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Plan {
     pub project_id: String,
     pub container: String,
@@ -80,7 +81,7 @@ impl Plan {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Rebuild {
     pub reason: RebuildReason,
     pub changed_fields: Vec<String>,
@@ -88,7 +89,7 @@ pub struct Rebuild {
     pub preserves: RebuildPreservation,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RebuildReason {
     ConfigChanged,
@@ -100,7 +101,7 @@ pub enum RebuildReason {
     FingerprintBaselineUnavailable,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct RebuildPreservation {
     pub home: bool,
     pub bind_mount_sources: bool,
@@ -152,7 +153,7 @@ fn applied_baseline<'a>(
     })
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Status {
     pub project_id: String,
     pub container: String,
@@ -172,7 +173,7 @@ pub struct Status {
     pub expires_at: Option<f64>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeState {
     Missing,
@@ -180,7 +181,7 @@ pub enum RuntimeState {
     Running,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncState {
     NotApplicable,
@@ -190,7 +191,7 @@ pub enum SyncState {
     LegacyMatch,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct Operation {
     pub operation_id: String,
     pub changed: bool,
@@ -199,7 +200,7 @@ pub struct Operation {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct ExecResult {
     pub container: String,
     pub argv: Vec<String>,
@@ -210,7 +211,7 @@ pub struct ExecResult {
     pub truncated: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct BoxSummary {
     pub project_id: String,
     pub name: String,
@@ -223,7 +224,7 @@ pub struct BoxSummary {
     pub expires_at: Option<f64>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, JsonSchema)]
 pub struct CleanupReport {
     pub removed: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

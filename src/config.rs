@@ -64,7 +64,9 @@ pub enum ProfileName {
 }
 
 /// Effective security profile.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     /// Desktop profile: host network/IPC by default, sudo, optional display/audio.

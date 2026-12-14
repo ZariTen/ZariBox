@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "tests/**"
       - "examples/**"
       - Cargo.toml
       - Cargo.lock
@@ -15,6 +16,7 @@ on:
     branches: [main]
     paths:
       - "src/**"
+      - "tests/**"
       - "examples/**"
       - Cargo.toml
       - Cargo.lock
