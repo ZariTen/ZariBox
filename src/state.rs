@@ -13,7 +13,7 @@
 //! hold both through rollback. Runtime locks are outside the configurable state
 //! root so projects with different state directories share the same name lock.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -248,17 +248,12 @@ impl IdentityFields {
 
 /// Packages to install and remove, each sorted and de-duplicated.
 pub fn package_drift(desired: &[String], applied: &[String]) -> (Vec<String>, Vec<String>) {
-    let missing = |from: &[String], other: &[String]| {
-        let mut out: Vec<String> = from
-            .iter()
-            .filter(|p| !other.contains(p))
-            .cloned()
-            .collect();
-        out.sort();
-        out.dedup();
-        out
-    };
-    (missing(desired, applied), missing(applied, desired))
+    let desired: BTreeSet<_> = desired.iter().collect();
+    let applied: BTreeSet<_> = applied.iter().collect();
+    (
+        desired.difference(&applied).copied().cloned().collect(),
+        applied.difference(&desired).copied().cloned().collect(),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -672,8 +667,11 @@ mod tests {
             (vec![], vec![])
         );
         assert_eq!(
-            package_drift(&s(&["git", "curl", "git"]), &s(&["git", "vim"])),
-            (s(&["curl"]), s(&["vim"]))
+            package_drift(
+                &s(&["zsh", "git", "curl", "zsh"]),
+                &s(&["vim", "git", "vim", "jq"])
+            ),
+            (s(&["curl", "zsh"]), s(&["jq", "vim"]))
         );
     }
 

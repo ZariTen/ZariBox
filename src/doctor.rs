@@ -123,23 +123,21 @@ pub fn run() -> Report {
 
 /// Run probes with custom hooks (tests).
 pub fn run_with(hooks: &Hooks) -> Report {
-    let mut checks = Vec::with_capacity(6);
-    checks.push(check_podman_path(&*hooks.podman_on_path));
-    let info = if checks.last().is_some_and(|c| c.status == Status::Pass) {
-        Some((hooks.podman_info)())
-    } else {
-        None
-    };
-    checks.push(check_podman_usable(info.as_ref()));
-    checks.push(check_rootless(&*hooks.uid, info.as_ref()));
-    checks.push(check_cgroup(&*hooks.cgroup_fs_present, info.as_ref()));
-    checks.push(check_state_dir(&(hooks.state_root)()));
-    checks.push(check_mcp_root((hooks.mcp_root)()));
-    Report::from_checks(checks)
+    let available = (hooks.podman_on_path)();
+    let probe = available.then(&*hooks.podman_info);
+    let info = probe.as_ref().and_then(|r| r.as_ref().ok());
+    Report::from_checks(vec![
+        check_podman_path(available),
+        check_podman_usable(probe.as_ref()),
+        check_rootless((hooks.uid)(), info),
+        check_cgroup(&*hooks.cgroup_fs_present, info),
+        check_state_dir(&(hooks.state_root)()),
+        check_mcp_root((hooks.mcp_root)()),
+    ])
 }
 
-fn check_podman_path(exists: &dyn Fn() -> bool) -> Check {
-    if exists() {
+fn check_podman_path(available: bool) -> Check {
+    if available {
         Check::new("podman_path", Status::Pass, "podman is on PATH")
     } else {
         Check::new("podman_path", Status::Fail, "podman was not found on PATH")
@@ -163,9 +161,8 @@ fn check_podman_usable(info: Option<&Result<PodmanInfo, String>>) -> Check {
     }
 }
 
-fn check_rootless(uid: &dyn Fn() -> u32, info: Option<&Result<PodmanInfo, String>>) -> Check {
-    let uid = uid();
-    let podman_rootless = info.and_then(|r| r.as_ref().ok()).and_then(|i| i.rootless);
+fn check_rootless(uid: u32, info: Option<&PodmanInfo>) -> Check {
+    let podman_rootless = info.and_then(|i| i.rootless);
     if uid == 0 {
         return Check::new(
             "rootless",
@@ -194,11 +191,8 @@ fn check_rootless(uid: &dyn Fn() -> u32, info: Option<&Result<PodmanInfo, String
     }
 }
 
-fn check_cgroup(cgroup_fs: &dyn Fn() -> bool, info: Option<&Result<PodmanInfo, String>>) -> Check {
-    let manager = info
-        .and_then(|r| r.as_ref().ok())
-        .and_then(|i| i.cgroup_manager.clone());
-    if let Some(manager) = manager {
+fn check_cgroup(cgroup_fs: &dyn Fn() -> bool, info: Option<&PodmanInfo>) -> Check {
+    if let Some(manager) = info.and_then(|i| i.cgroup_manager.as_deref()) {
         if manager.is_empty() || manager.eq_ignore_ascii_case("none") {
             return Check::new(
                 "cgroup",
@@ -415,6 +409,20 @@ mod tests {
         assert!(text.contains("all checks passed"), "{text}");
         assert!(text.contains("Podman on PATH"), "{text}");
         assert!(text.contains("[ok]"), "{text}");
+    }
+
+    #[test]
+    fn failed_podman_info_uses_host_probes() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = run_with(&Hooks {
+            podman_info: Box::new(|| Err("unavailable".into())),
+            cgroup_fs_present: Box::new(|| false),
+            ..hooks_ok(dir.path().join("state"))
+        });
+        let status = |id| report.checks.iter().find(|c| c.id == id).unwrap().status;
+        assert_eq!(status("podman_info"), Status::Fail);
+        assert_eq!(status("rootless"), Status::Pass);
+        assert_eq!(status("cgroup"), Status::Warn);
     }
 
     #[test]

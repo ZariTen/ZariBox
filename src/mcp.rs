@@ -386,6 +386,11 @@ impl Tools {
 
     /// Dispatch a tool call; the result is always a JSON object.
     pub fn call(&self, name: &str, args: Value) -> Result<Value> {
+        self.dispatch(name, args).map(|(value, _)| value)
+    }
+
+    fn dispatch(&self, name: &str, args: Value) -> Result<(Value, bool)> {
+        let mut failed = false;
         let value = match name {
             "zaribox_validate" => {
                 let args: ManifestArgs = parse_args(args)?;
@@ -443,7 +448,9 @@ impl Tools {
                     workdir: args.workdir,
                     env: args.env,
                 };
-                serde_json::to_value(self.service.exec_loaded(&config, request, deadline)?)?
+                let result = self.service.exec_loaded(&config, request, deadline)?;
+                failed = result.timed_out || result.exit_code != 0;
+                serde_json::to_value(result)?
             }
             "zaribox_remove" => {
                 let args: RemoveArgs = parse_args(args)?;
@@ -462,25 +469,19 @@ impl Tools {
             }
             "zaribox_cleanup" => {
                 let _: NoArgs = parse_args(args)?;
-                serde_json::to_value(self.service.cleanup_in(&self.settings.root))?
+                let report = self.service.cleanup_in(&self.settings.root);
+                failed = !report.errors.is_empty();
+                serde_json::to_value(report)?
             }
             other => bail!("unknown tool: {other}"),
         };
-        Ok(value)
+        Ok((value, failed))
     }
 
     fn tool_result(&self, name: &str, args: Value) -> CallToolResult {
-        match self.call(name, args) {
-            Ok(value)
-                if name == "zaribox_exec"
-                    && (value["exit_code"] != 0 || value["timed_out"] == true) =>
-            {
-                CallToolResult::structured_error(value)
-            }
-            Ok(value) if name == "zaribox_cleanup" && value.get("errors").is_some() => {
-                CallToolResult::structured_error(value)
-            }
-            Ok(value) => CallToolResult::structured(value),
+        match self.dispatch(name, args) {
+            Ok((value, true)) => CallToolResult::structured_error(value),
+            Ok((value, false)) => CallToolResult::structured(value),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
         }
     }
@@ -737,6 +738,16 @@ mod tests {
         );
         assert_eq!(response["result"]["structuredContent"]["exit_code"], 1);
         assert_eq!(response["result"]["isError"], true);
+        let timeout = call(
+            &tools,
+            "zaribox_exec",
+            json!({"target":"agent", "argv":["true"], "timeout": 1e-9}),
+        );
+        assert_eq!(
+            timeout["result"]["structuredContent"]["timed_out"], true,
+            "{timeout}"
+        );
+        assert_eq!(timeout["result"]["isError"], true);
     }
 
     #[test]

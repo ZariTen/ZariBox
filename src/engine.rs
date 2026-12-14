@@ -1219,8 +1219,12 @@ impl PodmanBackend {
             .success())
     }
 
-    fn ensure_user(&self, name: &str, home_dir: &str, passwordless_sudo: bool) -> Result<()> {
-        self.start_with(name, None)?;
+    fn setup_user_in_running_container(
+        &self,
+        name: &str,
+        home_dir: &str,
+        passwordless_sudo: bool,
+    ) -> Result<()> {
         let script = user_setup_script(&self.user(), home_dir, passwordless_sudo);
         let output = self.root_shell(name, &script)?;
         check(&output, &format!("initializing the user inside '{name}'"))
@@ -1324,7 +1328,11 @@ impl Backend for PodmanBackend {
         self.agent_cache.borrow_mut().insert(s(id), agent);
         self.start_with(id, Some(agent))?;
         if !(agent && request.policy.read_only_root) {
-            self.ensure_user(id, request.home_dir.trim_end_matches('/'), !agent)?;
+            self.setup_user_in_running_container(
+                id,
+                request.home_dir.trim_end_matches('/'),
+                !agent,
+            )?;
         }
         Ok(())
     }
@@ -1403,7 +1411,7 @@ impl Backend for PodmanBackend {
         self.start_with(name, None)?;
         if !self.user_exists(name, user.uid)? {
             let agent = self.is_agent(name, None)?;
-            self.ensure_user(name, &home_dir, !agent)?;
+            self.setup_user_in_running_container(name, &home_dir, !agent)?;
         }
         let cwd = std::env::current_dir().context("cannot determine the current directory")?;
         let workdir = mounted_workdir(&cwd, &self.container_mounts(name)?);
@@ -2113,6 +2121,14 @@ mod tests {
             after(&h.find(&["podman", "start"]), "--filter"),
             format!("id=^{CREATED_ID}$")
         );
+        assert_eq!(
+            h.log
+                .borrow()
+                .iter()
+                .filter(|args| args[1] == "start")
+                .count(),
+            1
+        );
         let create = h.find(&["podman", "create"]);
         let mounts = volumes(&create);
         let host_home = h.path("host-home").display().to_string();
@@ -2365,6 +2381,12 @@ mod tests {
         let cwd = std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let parent = cwd.parent().unwrap().display().to_string();
         let h = Harness::new(&[], move |args| {
+            if args.last().is_some_and(|v| v.starts_with("getent passwd")) {
+                return Output {
+                    exit_code: 1,
+                    ..Output::default()
+                };
+            }
             let stdout = if args[1] == "inspect" && args[3].contains(".Mounts") {
                 format!("{parent}\t/run/host/p\n")
             } else if args[1] == "inspect" && args[3].contains(LABEL_DESKTOP_SESSION) {
@@ -2380,6 +2402,20 @@ mod tests {
             }
         });
         assert_eq!(h.backend.enter("box", &StringMap::new()).unwrap(), 0);
+        assert_eq!(
+            h.log
+                .borrow()
+                .iter()
+                .filter(|args| args[1] == "start")
+                .count(),
+            1
+        );
+        assert!(
+            h.log
+                .borrow()
+                .iter()
+                .any(|args| args.last().unwrap().contains("useradd -M"))
+        );
         let args = h.interactive.borrow()[0].clone();
         assert_eq!(&args[..3], &v(&["podman", "exec", "-it"])[..]);
         assert_eq!(

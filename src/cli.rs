@@ -257,7 +257,7 @@ fn confirm(target: &str) -> bool {
 // `--json` keeps the structs the MCP tools also return. The default path is
 // for a person watching a terminal.
 
-fn fields(title: &str, rows: &[(&str, &str)]) -> String {
+fn fields(title: &str, rows: &[(&str, impl std::fmt::Display)]) -> String {
     let width = rows.iter().map(|(key, _)| key.len()).max().unwrap_or(0);
     let mut lines = Vec::with_capacity(rows.len() + 1);
     if !title.is_empty() {
@@ -429,11 +429,7 @@ fn render_status(status: &Status) -> String {
         rows.push(("expires", format_expiry(at)));
     }
     rows.push(("path", status.config_path.display().to_string()));
-    let borrowed: Vec<(&str, &str)> = rows
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    fields(&status.container, &borrowed)
+    fields(&status.container, &rows)
 }
 
 fn runtime_status(summary: &BoxSummary) -> &'static str {
@@ -461,13 +457,9 @@ fn render_list(boxes: &[BoxSummary]) -> String {
             if let Some(at) = summary.expires_at {
                 rows.push(("expires", format_expiry(at)));
             }
-            let borrowed: Vec<(&str, &str)> = rows
-                .iter()
-                .map(|(key, value)| (*key, value.as_str()))
-                .collect();
             fields(
                 &format!("{}  {}", summary.name, runtime_status(summary)),
-                &borrowed,
+                &rows,
             )
         })
         .collect::<Vec<_>>()

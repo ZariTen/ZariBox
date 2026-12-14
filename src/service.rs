@@ -1,6 +1,7 @@
 //! Orchestration shared by the CLI and the MCP server: validation, planning,
 //! reconciliation, execution, and removal of managed boxes.
 
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -73,6 +74,14 @@ pub struct Plan {
     pub legacy_baseline: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rebuild: Option<Rebuild>,
+}
+
+/// The plan and the runtime snapshot it was computed against.
+struct Reconciliation {
+    existing: Option<String>,
+    record: Option<ProjectRecord>,
+    plan: Plan,
+    needs_create: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -431,23 +440,12 @@ fn create_policy(manifest: &Manifest, project_id: &str) -> Result<CreatePolicy> 
     })
 }
 
-fn sorted_unique<'a>(packages: impl IntoIterator<Item = &'a String>) -> Vec<String> {
-    let set: std::collections::BTreeSet<&String> = packages.into_iter().collect();
-    set.into_iter().cloned().collect()
-}
-
-/// Rewrite the top-level `Packages:` block of a flat manifest, returning the
-/// packages that were added.
-fn merge_packages(manifest: &Manifest, installed: &[String]) -> Result<Vec<String>> {
-    let added = sorted_unique(installed.iter().filter(|p| !manifest.packages.contains(p)));
-    if added.is_empty() {
-        return Ok(added);
-    }
+/// Rewrite the top-level `Packages:` block of a flat manifest.
+fn write_packages(manifest: &Manifest, merged: &[String]) -> Result<()> {
     ensure!(
         !manifest.is_agent_box(),
         "export only edits desktop manifests; add packages to Runtime.Packages manually"
     );
-    let merged = sorted_unique(manifest.packages.iter().chain(&added));
     let block: String = std::iter::once("Packages:\n".to_string())
         .chain(merged.iter().map(|p| format!("  - {p}\n")))
         .collect();
@@ -466,8 +464,7 @@ fn merge_packages(manifest: &Manifest, installed: &[String]) -> Result<Vec<Strin
         }
         None => format!("{}\n{block}", text.trim_end_matches('\n')),
     };
-    state::atomic_write(&manifest.path, &updated)?;
-    Ok(added)
+    state::atomic_write(&manifest.path, &updated)
 }
 
 // ---------------------------------------------------------------------------
@@ -557,6 +554,18 @@ impl Service {
     }
 
     pub(crate) fn plan_loaded(&self, manifest: &Manifest, access: Access) -> Result<Plan> {
+        self.inspect(manifest, access, |store, id| {
+            Ok(self.plan_manifest(manifest, &store, id, false)?.plan)
+        })
+    }
+
+    /// Keep the scoped read locks until every runtime probe has finished.
+    fn inspect<T>(
+        &self,
+        manifest: &Manifest,
+        access: Access,
+        inspect: impl FnOnce(ProjectStore, Option<String>) -> Result<T>,
+    ) -> Result<T> {
         let store = ProjectStore::for_canonical_path(&manifest.path);
         let name = &manifest.name;
         let _locks = if access == Access::AgentOnly {
@@ -570,7 +579,7 @@ impl Service {
         {
             self.verify_agent_id(id, name, &store.project_id)?;
         }
-        self.plan_manifest(manifest, &store, id.as_deref())
+        inspect(store, id)
     }
 
     fn runtime_policy_drift(
@@ -605,8 +614,10 @@ impl Service {
         &self,
         manifest: &Manifest,
         store: &ProjectStore,
-        id: Option<&str>,
-    ) -> Result<Plan> {
+        existing: Option<String>,
+        recreate: bool,
+    ) -> Result<Reconciliation> {
+        let id = existing.as_deref();
         let record = store.load()?;
         let baseline = applied_baseline(record.as_ref(), &manifest.name, id);
         let legacy_baseline = baseline.is_some_and(|r| r.applied_fields.is_none());
@@ -634,14 +645,21 @@ impl Service {
             None
         };
         let identity = state::identity_digest(manifest);
+        let needs_create = id.is_none() || recreate || rebuild.is_some();
         let mut actions = Vec::new();
+        let mut push = |action: Action| {
+            actions.push(PlannedAction {
+                destructive: action.destructive(),
+                action,
+            })
+        };
         let applied: &[String] = if id.is_none() {
-            actions.push(Action::Create {
+            push(Action::Create {
                 image: manifest.image.clone(),
             });
             &[]
-        } else if rebuild.is_some() {
-            actions.push(Action::Recreate {
+        } else if needs_create {
+            push(Action::Recreate {
                 from: baseline.map(|r| r.applied_identity_digest.clone()),
                 to: identity.clone(),
             });
@@ -653,24 +671,17 @@ impl Service {
         };
         let (install, remove) = state::package_drift(&manifest.packages, applied);
         if !install.is_empty() {
-            actions.push(Action::InstallPackages { packages: install });
+            push(Action::InstallPackages { packages: install });
         }
         if !remove.is_empty() {
-            actions.push(Action::RemovePackages { packages: remove });
+            push(Action::RemovePackages { packages: remove });
         }
-        if (id.is_none() || rebuild.is_some()) && !manifest.run.is_empty() {
-            actions.push(Action::RunPostInstall {
+        if needs_create && !manifest.run.is_empty() {
+            push(Action::RunPostInstall {
                 count: manifest.run.len(),
             });
         }
-        let actions: Vec<PlannedAction> = actions
-            .into_iter()
-            .map(|action| PlannedAction {
-                destructive: action.destructive(),
-                action,
-            })
-            .collect();
-        Ok(Plan {
+        let plan = Plan {
             project_id: store.project_id.clone(),
             container: manifest.name.clone(),
             config_path: manifest.path.clone(),
@@ -679,6 +690,12 @@ impl Service {
             identity_digest: identity,
             legacy_baseline,
             rebuild,
+        };
+        Ok(Reconciliation {
+            existing,
+            record,
+            plan,
+            needs_create,
         })
     }
 
@@ -687,20 +704,19 @@ impl Service {
     }
 
     pub(crate) fn status_loaded(&self, manifest: &Manifest, access: Access) -> Result<Status> {
-        let store = ProjectStore::for_canonical_path(&manifest.path);
+        self.inspect(manifest, access, |store, id| {
+            self.status_manifest(manifest, store, id)
+        })
+    }
+
+    fn status_manifest(
+        &self,
+        manifest: &Manifest,
+        store: ProjectStore,
+        id: Option<String>,
+    ) -> Result<Status> {
         let name = &manifest.name;
-        let _locks = if access == Access::AgentOnly {
-            Some(self.mutation_locks(&store, name, DEFAULT_LOCK_TIMEOUT)?)
-        } else {
-            None
-        };
         let record = store.load()?;
-        let id = self.backend.container_id(name)?;
-        if access == Access::AgentOnly
-            && let Some(id) = &id
-        {
-            self.verify_agent_id(id, name, &store.project_id)?;
-        }
         let runtime_state = match &id {
             None => RuntimeState::Missing,
             Some(id) if self.backend.is_running(id)? => RuntimeState::Running,
@@ -875,10 +891,14 @@ impl Service {
         Ok((project, runtime))
     }
 
-    /// Install/remove packages to match the manifest; reports whether any changed.
-    fn sync_packages(&self, id: &str, manifest: &Manifest, applied: &[String]) -> Result<bool> {
-        let (install, remove) = state::package_drift(&manifest.packages, applied);
-        let changed = !(install.is_empty() && remove.is_empty());
+    /// Apply only the package changes from the force-checked plan.
+    fn sync_packages(
+        &self,
+        id: &str,
+        manifest: &Manifest,
+        actions: Vec<PlannedAction>,
+    ) -> Result<bool> {
+        let mut changed = false;
         let manager = PackageManager::detect(&manifest.image);
         let options = ExecOptions {
             check: true,
@@ -886,13 +906,17 @@ impl Service {
             max_output: Some(PROVISION_OUTPUT_LIMIT),
             ..ExecOptions::default()
         };
-        for (verb, script, packages) in [
-            ("installing", pkgmgr::install_script(manager), install),
-            ("removing", pkgmgr::remove_script(manager), remove),
-        ] {
-            if packages.is_empty() {
-                continue;
-            }
+        for planned in actions {
+            let (verb, script, packages) = match planned.action {
+                Action::InstallPackages { packages } => {
+                    ("installing", pkgmgr::install_script(manager), packages)
+                }
+                Action::RemovePackages { packages } => {
+                    ("removing", pkgmgr::remove_script(manager), packages)
+                }
+                _ => continue,
+            };
+            changed = true;
             logging::progress(&format!("{verb} {}", package_preview(&packages)));
             let command: Vec<String> = ["sh", "-c", &script, "_"]
                 .into_iter()
@@ -935,23 +959,14 @@ impl Service {
         if let Some(id) = &existing {
             self.verify_access(id, &manifest.name, &store.project_id, access)?;
         }
-        let missing = existing.is_none();
-        let plan = self.plan_manifest(manifest, &store, existing.as_deref())?;
+        let pending = self.plan_manifest(manifest, &store, existing, options.recreate)?;
         ensure!(
-            options.force || options.recreate || !plan.requires_force,
+            options.force || options.recreate || !pending.plan.requires_force,
             "plan contains destructive actions; rerun with --force"
         );
-        let needs_create = missing || options.recreate || plan.rebuild.is_some();
 
         let mut rollback = Rollback::default();
-        let result = self.reconcile(
-            manifest,
-            &store,
-            &operation_id,
-            existing,
-            needs_create,
-            &mut rollback,
-        );
+        let result = self.reconcile(manifest, &store, &operation_id, pending, &mut rollback);
         match result {
             Ok(operation) => Ok(operation),
             Err(error) => Err(match rollback.undo(backend, &manifest.name) {
@@ -966,21 +981,17 @@ impl Service {
         manifest: &Manifest,
         store: &ProjectStore,
         operation_id: &str,
-        existing: Option<String>,
-        needs_create: bool,
+        pending: Reconciliation,
         rollback: &mut Rollback,
     ) -> Result<Operation> {
         let backend = self.backend.as_ref();
         let name = manifest.name.as_str();
-        let record = store.load()?;
-        let applied = if needs_create {
-            &[][..]
-        } else {
-            &record
-                .as_ref()
-                .context("applied record disappeared")?
-                .applied_packages
-        };
+        let Reconciliation {
+            existing,
+            record,
+            plan,
+            needs_create,
+        } = pending;
         let mut actions = Vec::new();
         let mut warnings = Vec::new();
         let home = home_for(manifest);
@@ -1057,7 +1068,7 @@ impl Service {
             existing.context("container disappeared during reconciliation")?
         };
 
-        if self.sync_packages(&id, manifest, applied)? {
+        if self.sync_packages(&id, manifest, plan.actions)? {
             actions.push("sync_packages");
         }
 
@@ -1078,12 +1089,10 @@ impl Service {
                     "running {count} post-install command{}",
                     if count == 1 { "" } else { "s" }
                 ));
-            }
-            for command in &manifest.run {
-                let argv = ["sh".to_string(), "-lc".to_string(), command.clone()];
-                backend.exec(&id, &argv, &options)?;
-            }
-            if !manifest.run.is_empty() {
+                for command in &manifest.run {
+                    let argv = ["sh".to_string(), "-lc".to_string(), command.clone()];
+                    backend.exec(&id, &argv, &options)?;
+                }
                 actions.push("run_post_install");
             }
             backend.post_install(&id, &home.to_string_lossy())?;
@@ -1097,7 +1106,7 @@ impl Service {
             container_name: name.to_string(),
             backend: backend.name().to_string(),
             applied_identity_digest: if needs_create {
-                state::identity_digest(manifest)
+                plan.identity_digest
             } else {
                 record
                     .as_ref()
@@ -1284,18 +1293,25 @@ impl Service {
             ..ExecOptions::default()
         };
         let output = self.backend.exec(&id, &command, &options)?;
-        let installed: Vec<String> = output
+        let declared: BTreeSet<_> = manifest.packages.iter().map(String::as_str).collect();
+        let installed: BTreeSet<_> = output
             .stdout
             .lines()
             .filter_map(|line| line.split_whitespace().next())
-            .map(String::from)
             .collect();
-        let added = merge_packages(&manifest, &installed)?;
-        if !added.is_empty()
-            && let Some(mut record) = store.load()?
+        let added: Vec<_> = installed
+            .difference(&declared)
+            .map(|p| p.to_string())
+            .collect();
+        if added.is_empty() {
+            return Ok(added);
+        }
+        let merged: Vec<_> = declared.union(&installed).map(|p| p.to_string()).collect();
+        write_packages(&manifest, &merged)?;
+        if let Some(mut record) = store.load()?
             && applied_baseline(Some(&record), name, Some(&id)).is_some()
         {
-            record.applied_packages = sorted_unique(manifest.packages.iter().chain(&added));
+            record.applied_packages = merged;
             store.save(&mut record)?;
         }
         Ok(added)
@@ -2205,6 +2221,40 @@ pub(crate) mod tests {
         assert_eq!(missing["config_in_sync"], false);
         assert_eq!(missing["applied_packages"], json!([]));
         assert_eq!(missing["install"], json!([]));
+    }
+
+    #[test]
+    fn explicit_recreate_reinstalls_packages_when_in_sync() {
+        let sandbox = Sandbox::new();
+        let path = sandbox.manifest(
+            "dev.yaml",
+            "Image: archlinux\nPackages: [git]\nRun: [echo hi]\n",
+        );
+        let (service, fake) = service();
+        service
+            .ensure(arg(&path), EnsureOptions::default())
+            .unwrap();
+        assert!(service.plan(arg(&path)).unwrap().actions.is_empty());
+        fake.borrow_mut().calls.clear();
+        let op = service
+            .ensure(
+                arg(&path),
+                EnsureOptions {
+                    recreate: true,
+                    ..EnsureOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            op.actions,
+            ["recreate", "sync_packages", "run_post_install"]
+        );
+        assert!(
+            fake.borrow()
+                .calls
+                .iter()
+                .any(|c| c.starts_with("exec id-2 ") && c.ends_with(" _ git"))
+        );
     }
 
     #[test]
