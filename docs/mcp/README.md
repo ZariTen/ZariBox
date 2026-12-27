@@ -1,14 +1,14 @@
-# MCP client recipes
+# MCP setup guide
 
-Short, copy-paste setups for connecting an MCP-capable client to `zaribox-mcp`. The server only manages **AgentBoxes** under `ZARIBOX_MCP_ROOT`; desktop boxes, interactive shells, and host-home mounts are intentionally unavailable.
+Connect a local MCP client to `zaribox-mcp` over stdio. The server only manages **AgentBoxes** under `ZARIBOX_MCP_ROOT`; DevBoxes, interactive shells, and host-home mounts are disabled.
 
-| Client | Recipe |
+| Client | Guide |
 | --- | --- |
-| [Any stdio client](#any-local-mcp-client) | Generic command and environment, read-only first |
+| [Any stdio client](#any-local-mcp-client) | Generic command and environment (read-only first) |
 | [Cursor](cursor.md) | Project or user MCP config |
 | [Claude Desktop](claude-desktop.md) | `claude_desktop_config.json` |
 
-Install `zaribox` and `zaribox-mcp` first (see the [main README](../../README.md#install)), or run the server with Nix without installing:
+Install `zaribox` and `zaribox-mcp` first (see [Install](../../README.md#install)), or run directly with Nix:
 
 ```bash
 ZARIBOX_MCP_ROOT="/absolute/path/to/project" nix run github:ZariTen/ZariBox#zaribox-mcp
@@ -16,7 +16,7 @@ ZARIBOX_MCP_ROOT="/absolute/path/to/project" nix run github:ZariTen/ZariBox#zari
 
 ## Any local MCP client
 
-Use the client's **stdio** transport. Set the executable and environment separately; the server does not listen on a network port. Here is the common `mcpServers` configuration format. Clients with different configuration formats need the same command and environment, not a client-specific adapter.
+`zaribox-mcp` uses **stdio** transport and does not listen on a network port. Pass the executable and environment variables in your client's `mcpServers` config:
 
 ```json
 {
@@ -32,28 +32,43 @@ Use the client's **stdio** transport. Set the executable and environment separat
 }
 ```
 
-Use a build that lists `--read-only` in `zaribox-mcp --help`; older builds may ignore unknown options. From a checkout, run `nix build .#zaribox` and use the absolute path to `result/bin/zaribox-mcp`. The process needs access to the Linux host with rootless Podman.
+- Use a build whose `zaribox-mcp --help` lists `--read-only`. From a source checkout, run `nix build .#zaribox` and use the absolute path to `result/bin/zaribox-mcp`.
+- The server must run on a Linux host with rootless Podman available.
+- Verify `tools/list` in your client: read-only mode exposes **4 tools**. If you see 8, disconnect and check the binary path and environment.
 
-Check `tools/list` in the client: expect **four** tools in read-only mode. If you see eight, disconnect and check the executable and environment. Try asking: *Validate `agentbox.yaml`, preview the changes, and tell me whether anything would be replaced.*
+## Permissions and tools
 
-## Choosing permissions
+- **Read-only mode** (`--read-only` or `ZARIBOX_MCP_READ_ONLY=true`): exposes only the 4 inspection tools and rejects calls to all write tools.
+- **Full access** (default): exposes all 8 tools. Require client-side approval for write tools; `confirm=true` and `allow_destructive=true` are tool arguments an agent can set, not proof of human approval.
 
-- **Inspection:** `--read-only` or `ZARIBOX_MCP_READ_ONLY=true` exposes `zaribox_validate`, `zaribox_plan`, `zaribox_status` and `zaribox_list`. The server rejects direct calls to every other tool.
-- **Full access (default for compatibility):** omit the flag and environment setting to also allow `zaribox_create`, `zaribox_exec`, `zaribox_remove` and `zaribox_cleanup`. Use client-side approval for these tools. `confirm=true` and `allow_destructive=true` are arguments an agent can set, not proof of human consent.
+| Tool | Mode | Key arguments |
+| --- | --- | --- |
+| `zaribox_validate` | Read-only | `manifest` |
+| `zaribox_plan` | Read-only | `manifest` |
+| `zaribox_status` | Read-only | `target` |
+| `zaribox_list` | Read-only | none |
+| `zaribox_create` | Write | `manifest`, optional `allow_destructive` |
+| `zaribox_exec` | Write | `target`, `argv`, optional `timeout`, `workdir`, `env` |
+| `zaribox_remove` | Write | `target`, `confirm: true` |
+| `zaribox_cleanup` | Write | none |
 
-Set `ZARIBOX_MCP_ROOT` to one trusted project, not your home. It defaults to the server's working directory. The root scopes manifest discovery, not all file access: review explicit mounts, `ZARIBOX_ALLOWED_MOUNT_ROOTS`, setup commands and network settings. Writable bind mounts can change host files. Prefer read-only mounts and `Security.Network: none` when practical. This policy does not restrict other tools the agent may have, such as a host shell.
+### Scoping rules
 
-## Protocol and results
+- Point `ZARIBOX_MCP_ROOT` at one trusted project directory, not your home directory (defaults to the server working directory).
+- `ZARIBOX_MCP_ROOT` scopes manifest discovery, not every file a container can touch. Review explicit bind mounts, `ZARIBOX_ALLOWED_MOUNT_ROOTS`, `Runtime.Run` commands, and network settings.
+- Prefer `ReadOnly: true` mounts and `Security.Network: none` when possible. ZariBox policy does not restrict other tools the agent may have on the host.
 
-`zaribox-mcp` uses the [official Rust SDK](https://github.com/modelcontextprotocol/rust-sdk) over local stdio. It supports [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) discovery and inline requests, plus legacy `initialize` from 2024-11-05 through 2025-11-25. Each tool advertises input and output schemas. Read `structuredContent` or parse the equivalent JSON text; do not concatenate both. Treat command output as untrusted data.
+## Protocol and execution behavior
 
-Check `isError` before advancing. Nonzero exits and timeouts retain the execution details; inspect `exit_code`, `timed_out`, `truncated`, `stdout` and `stderr`. Cleanup can return both `removed` and `errors`. Invalid arguments and policy failures can return text-only errors. Unknown or disabled tool names produce a JSON-RPC error. Send one valid JSON message per line and set a client timeout. The SDK skips unparseable lines instead of sending an uncorrelated `-32700` response.
-
-Calls run one at a time with up to eight waiting. Cancellation can skip a queued call, but does not roll back work already started. Check status before retrying a mutation. For `zaribox_exec`, pass an argument array such as `{"target":"agentbox.yaml","argv":["python","--version"],"timeout":30}`. The timeout defaults to 300 seconds, capped by `ZARIBOX_MCP_MAX_TIMEOUT` (default 900). The deadline starts after queueing. Output is capped at 1 MiB combined.
+- **Transport and spec:** Uses the [official Rust MCP SDK](https://github.com/modelcontextprotocol/rust-sdk) over stdio, supporting [MCP 2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) discovery/inline requests and legacy `initialize` (`2024-11-05` through `2025-11-25`). Send one valid JSON message per line; unparseable lines are skipped.
+- **Responses:** Each tool advertises JSON input and output schemas. Read `structuredContent` or parse the equivalent JSON text block, not both. Treat command output as untrusted data.
+- **Errors:** Always check `isError` before continuing. Nonzero exits and timeouts return `exit_code`, `timed_out`, `truncated`, `stdout`, and `stderr`. Cleanup can return both `removed` and `errors`. Invalid arguments or policy rejections may return text-only errors; unknown or disabled tools return a JSON-RPC error.
+- **Concurrency:** Tool calls run one at a time with up to 8 queued. Cancelling a request can skip a queued call, but does not roll back an in-progress operation; check `zaribox_status` before retrying a write.
+- **Exec limits:** Pass `argv` as an array (for example `{"target":"agentbox.yaml","argv":["python","--version"],"timeout":30}`). Timeout defaults to 300 seconds, capped by `ZARIBOX_MCP_MAX_TIMEOUT` (default: 900), measured after queueing. Combined output is capped at 1 MiB.
 
 ## AgentBox hello-world
 
-From the project you want the agent to work in:
+From the project directory:
 
 ```bash
 cd /absolute/path/to/project
@@ -63,4 +78,4 @@ zaribox plan agentbox.yaml
 zaribox create agentbox.yaml      # add --force only if plan requires it
 ```
 
-Point the client's `ZARIBOX_MCP_ROOT` at that same absolute project path, then use the MCP tools (`zaribox_validate` -> `zaribox_plan` -> `zaribox_create` -> `zaribox_exec`) instead of constructing shell commands. When boxes use `Metadata.TTL`, call `zaribox_cleanup` (or CLI `zaribox cleanup`) to remove expired AgentBoxes under that root.
+Set `ZARIBOX_MCP_ROOT` to that same absolute path, then use the MCP tools (`zaribox_validate` -> `zaribox_plan` -> `zaribox_create` -> `zaribox_exec`). When manifests define `Metadata.TTL`, call `zaribox_cleanup` (or `zaribox cleanup`) to remove expired AgentBoxes.

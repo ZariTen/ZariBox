@@ -1,25 +1,33 @@
 # Operating ZariBox
 
-## Plan, status, and rebuilds
+## Plan and status
 
-`plan` previews changes and explains why a rebuild is needed. It reports changed field names, not values, and covers manifest inputs and resolved paths such as bind sources. It does not diff the full Podman configuration or process environment flags such as `ZARIBOX_PODMAN_RELABEL`. An outdated AgentBox startup policy can require a rebuild even when the manifest is unchanged.
+- **`plan`** previews changes and explains why a rebuild is needed. It reports changed field names (not values) for manifest inputs and resolved bind paths. It does not diff the full Podman config or process env flags like `ZARIBOX_PODMAN_RELABEL`. An outdated AgentBox startup policy can trigger a rebuild even when the manifest did not change.
+- **`status`** separates live container state from configuration and package drift. It compares against the last applied state record (not a live package inventory) and shows the desired image reference separately from the live image digest. If the container is missing or has no package baseline, use `plan` to preview provisioning.
+- **Fingerprints and privacy:** Field diffs use HMACs bound to the runtime ID and a local `0600` key file next to the project lock. Keep the key, `state.json`, and plan JSON private. Without the key (or for legacy records without a runtime ID), ZariBox falls back to an aggregate digest and cannot report field-level diffs or label-only changes.
+- **Machine-readable output:** CLI `--json` and the MCP `zaribox_plan` / `zaribox_status` tools expose the same data structures.
 
-`status` reports the live container separately from configuration and package drift. It compares against the last applied record, not a live package inventory, and shows the desired image reference separately from the live image digest. If the container is missing or the package baseline is unknown, `status` cannot show a package delta; use `plan` to preview provisioning. If the runtime ID changed, `plan` requires a rebuild and discards the old package baseline. Older records without an ID still reconcile by name and aggregate digest, but cannot verify package or configuration sync; that digest also misses label-only changes. CLI `--json` and the MCP `zaribox_plan` and `zaribox_status` tools expose the same plan and status data.
+## Rebuilds and package export
 
-Use `zaribox export <file>` to record packages installed manually in a DevBox. A rebuild replaces the writable layer but keeps the box home and host bind sources. If you change a mount mapping, the rebuilt box may use a different host path. See [desktop session access](manifest.md#desktop-session-access) before exporting or rebuilding an older DevBox.
+- Run `zaribox export <file>` to record manually installed DevBox packages in the manifest.
+- A rebuild replaces the container's writable layer while keeping the box home and host bind sources. Changing a mount mapping can point the rebuilt container at a different host path.
+- If the runtime ID changed, `plan` requires a rebuild and discards the old package baseline.
+- See [Desktop session access](manifest.md#desktop-session-access) before exporting or rebuilding a pre-v0.4 DevBox.
 
-Field fingerprints use HMACs bound to the runtime ID and a local project key. The key is stored separately from `state.json` in a `0600` file next to the project lock. Without it, ZariBox cannot produce a field diff. Keep the key, project state, and plan JSON private. The original unkeyed digest is retained for compatibility.
+## Locks and container ownership
 
-## Container ownership and locks
+- **Locks:** ZariBox takes the project lock before the Podman name lock (`$XDG_RUNTIME_DIR/zaribox/runtime-locks`, or `~/.local/state/zaribox/runtime-locks` when unset). Projects sharing that lock directory coordinate on container names even with separate state directories. Interactive shells hold both locks until exit. Locks are advisory; avoid modifying managed containers directly with `podman` while ZariBox is running.
+- **Ownership:** Reconciliation and removal require both the ZariBox managed label and matching project label. Older containers without a project label are not adopted or replaced.
+- **Name and flag safety:**
+  - 64-character hex names (full Podman IDs) are reserved. ZariBox refuses to act when an exact container name shadows an ID.
+  - `ExtraFlags` cannot override `--name`, `--replace`, or `--cidfile`.
+  - If a failed `create` leaves no valid CID file, ZariBox does not guess which container to remove.
 
-ZariBox takes the project lock before the Podman name lock when changing or starting a container. Projects using the same `$XDG_RUNTIME_DIR/zaribox/runtime-locks` directory share name locks, even when they have different state directories. Without `XDG_RUNTIME_DIR`, the fallback is `~/.local/state/zaribox/runtime-locks`. An interactive shell holds both locks until it exits. These locks are advisory: avoid changing the same runtime with Podman directly while ZariBox is operating.
+## Agent commands, offline mode, and cleanup
 
-Reconciliation and removal require both the ZariBox managed label and the matching project label. ZariBox does not adopt or replace older containers without a project label. Names that look like full Podman IDs (64 hex digits) are reserved, and ZariBox refuses to act on an ID shadowed by an exact Podman name. `ExtraFlags` cannot override `--name`, `--replace`, or `--cidfile`. If a failed create leaves no valid CID file, ZariBox does not guess which container to remove.
-
-## Agent commands and cleanup
-
-Agent commands run without sudo. AgentBoxes do not support `enter` or `exec --root`; package provisioning is separate. The `exec` timeout covers lock waits, Podman probes and startup, and output collection. When it expires, ZariBox stops waiting for the local Podman client. The command may still be running in the container.
-
-For offline execution, use an image with the necessary packages already installed, omit `Runtime.Packages`, and set `Security.Network: none`. This disables container networking, not Podman image pulls. If the host is offline too, use an image already available locally.
-
-`zaribox remove` keeps the box home. `zaribox cleanup` uses the saved expiry and container name even if the manifest has changed or is unreadable. It continues after individual removal failures, then exits nonzero if any removal failed. CLI JSON keeps `data.removed` and adds `data.errors` on failure. MCP reports the same lists in `structuredContent` and sets `isError` on failure.
+- **AgentBox execution:** Commands run without sudo. `enter` and `exec --root` are disabled; package installation happens separately during provisioning.
+- **Timeouts:** The `exec` timeout covers lock waits, Podman probes/startup, and output collection. On expiry, ZariBox stops waiting for the local Podman client, though the command may still be running inside the container.
+- **Offline execution:** Use an image with all required packages preinstalled, omit `Runtime.Packages`, and set `Security.Network: none`. This disables container networking, not Podman image pulls; if the host is offline too, use an image already present locally.
+- **Removal and cleanup:**
+  - `zaribox remove` deletes the container and keeps its home directory.
+  - `zaribox cleanup` removes expired AgentBoxes using their saved expiry time and container name, even if the manifest changed or is unreadable. It continues after individual failures and exits nonzero if any removal failed, reporting both `removed` and `errors` in CLI JSON (`data`) and MCP (`structuredContent`, with `isError`).

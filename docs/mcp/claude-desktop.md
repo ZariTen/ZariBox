@@ -1,6 +1,6 @@
 # Claude Desktop
 
-Add `zaribox-mcp` to Claude Desktop's MCP servers so Claude can manage AgentBoxes under one project root.
+Connect `zaribox-mcp` to Claude Desktop so Claude can manage AgentBoxes under one project root.
 
 ## 1. Prepare the project
 
@@ -11,7 +11,7 @@ zaribox validate agentbox.yaml
 zaribox create agentbox.yaml
 ```
 
-Use the **absolute** path for `ZARIBOX_MCP_ROOT` below.
+Use this directory's **absolute** path for `ZARIBOX_MCP_ROOT`.
 
 ## 2. Edit Claude's config
 
@@ -22,7 +22,7 @@ Config file locations:
 | Linux | `~/.config/Claude/claude_desktop_config.json` |
 | macOS | `~/Library/Application Support/Claude/claude_desktop_config.json` |
 
-Merge (or create) an `mcpServers` entry:
+Add or merge this `mcpServers` entry:
 
 ```json
 {
@@ -37,7 +37,7 @@ Merge (or create) an `mcpServers` entry:
 }
 ```
 
-`zaribox-mcp` must be on the `PATH` visible to Claude Desktop (for example `~/.local/bin` after `./install.sh install`).
+Make sure `zaribox-mcp` is on the `PATH` visible to Claude Desktop (for example `~/.local/bin` after `./install.sh install`), or pass its absolute path.
 
 ### Without installing (Nix)
 
@@ -55,10 +55,13 @@ Merge (or create) an `mcpServers` entry:
 }
 ```
 
+Optional `env` settings:
+
+- `"ZARIBOX_MCP_READ_ONLY": "true"` to allow only inspection tools (`validate`, `plan`, `status`, `list`).
+- `"ZARIBOX_MCP_MAX_TIMEOUT": "1800"` to raise the exec timeout cap in seconds (default: `900`).
+
 Restart Claude Desktop after saving the file.
 
 ## 3. Use it
 
-Claude should list tools such as `zaribox_status` and `zaribox_exec` for the configured root. Follow `validate` -> `plan` -> `create` before running work inside the box. The server will not expose interactive `enter`, desktop manifests, or host-home mounts.
-
-Optional: set `ZARIBOX_MCP_MAX_TIMEOUT` in `env` (seconds; default 900) if long builds need a higher ceiling.
+Claude should list tools such as `zaribox_status` and `zaribox_exec` for the configured root. Follow `zaribox_validate` -> `zaribox_plan` -> `zaribox_create` before running commands. The server does not expose `enter`, DevBox manifests, or host-home mounts.

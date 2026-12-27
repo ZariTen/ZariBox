@@ -1,10 +1,39 @@
-<svg viewBox="0 0 500 500" width="150" height="150" xmlns="http://www.w3.org/2000/svg">
-  <g transform="translate(0, 40)">
-    <line x1="70" y1="404" x2="430" y2="404" stroke="#000000" stroke-width="8" stroke-linecap="round" />
-    <polygon points="100,150 150,100 350,100 400,150" fill="#000000" stroke="#000000" stroke-width="8" stroke-linejoin="round" />
-    <rect x="100" y="150" width="300" height="250" fill="#ffffff" stroke="#000000" stroke-width="8" stroke-linejoin="round" />
-    <circle cx="250" cy="275" r="90" fill="#000000" />
-    
-    <path d="M 205 225 L 295 225 L 205 325 L 295 325" fill="none" stroke="#ffffff" stroke-width="28" stroke-linejoin="miter" stroke-linecap="square" />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="ZariBox">
+  <!-- Crisp white perimeter keyline (invisible on white, sharp blueprint outline on dark themes) -->
+  <g fill="#FFFFFF" stroke="#FFFFFF" stroke-width="5" stroke-linejoin="miter">
+    <rect x="15" y="15" width="98" height="98"/>
+    <rect x="10" y="10" width="18" height="18"/>
+    <rect x="100" y="10" width="18" height="18"/>
+    <rect x="10" y="100" width="18" height="18"/>
+    <rect x="100" y="100" width="18" height="18"/>
   </g>
+
+  <!-- Heavy steel container frame -->
+  <rect x="18" y="18" width="92" height="92" fill="#FFFFFF" stroke="#111111" stroke-width="6" stroke-linejoin="miter"/>
+
+  <!-- Bottom bay: isolated pitch-black execution chamber -->
+  <rect x="18" y="64" width="92" height="46" fill="#111111"/>
+
+  <!-- Four intermodal container corner castings -->
+  <g fill="#111111">
+    <rect x="10" y="10" width="18" height="18"/>
+    <rect x="100" y="10" width="18" height="18"/>
+    <rect x="10" y="100" width="18" height="18"/>
+    <rect x="100" y="100" width="18" height="18"/>
+  </g>
+  <g fill="#FFFFFF">
+    <rect x="15" y="15" width="8" height="8"/>
+    <rect x="105" y="15" width="8" height="8"/>
+    <rect x="15" y="105" width="8" height="8"/>
+    <rect x="105" y="105" width="8" height="8"/>
+  </g>
+
+  <!-- Top bay: declarative YAML manifest (aligned to x=36..92 grid) -->
+  <rect x="36" y="27" width="24" height="7" fill="#FF4F00"/>
+  <rect x="46" y="39" width="46" height="7" fill="#111111"/>
+  <rect x="46" y="51" width="32" height="7" fill="#111111"/>
+
+  <!-- Bottom bay: square-cut terminal prompt (aligned to x=36..92 grid) -->
+  <polygon points="36,72.5 47,72.5 60,85.5 47,98.5 36,98.5 49,85.5" fill="#FFFFFF"/>
+  <rect x="66" y="90.5" width="26" height="8" fill="#FF4F00"/>
 </svg>

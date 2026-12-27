@@ -1,6 +1,6 @@
 # Cursor
 
-Wire `zaribox-mcp` into Cursor so agents can manage AgentBoxes for one project root.
+Connect `zaribox-mcp` to Cursor so agents can manage AgentBoxes under one project root.
 
 ## 1. Prepare the project
 
@@ -11,11 +11,11 @@ zaribox validate agentbox.yaml
 zaribox create agentbox.yaml
 ```
 
-`ZARIBOX_MCP_ROOT` must be this directory's **absolute** path. Relative paths are easy to mis-resolve when Cursor launches the server.
+Use this directory's **absolute** path for `ZARIBOX_MCP_ROOT`. Relative paths can resolve against the wrong working directory when Cursor starts the server.
 
-## 2. MCP configuration
+## 2. Configure Cursor
 
-Add a server entry (project `.cursor/mcp.json`, or your user MCP settings -- Cursor's UI labels vary by version):
+Add a server entry to `.cursor/mcp.json` (project-scoped) or your user MCP settings:
 
 ```json
 {
@@ -30,7 +30,7 @@ Add a server entry (project `.cursor/mcp.json`, or your user MCP settings -- Cur
 }
 ```
 
-Ensure `zaribox-mcp` is on the `PATH` that Cursor inherits (for example after `./install.sh install` into `~/.local/bin`).
+Make sure `zaribox-mcp` is on the `PATH` Cursor inherits (for example `~/.local/bin` after `./install.sh install`), or pass its absolute path.
 
 ### Without installing (Nix)
 
@@ -48,8 +48,11 @@ Ensure `zaribox-mcp` is on the `PATH` that Cursor inherits (for example after `.
 }
 ```
 
+Optional `env` settings:
+
+- `"ZARIBOX_MCP_READ_ONLY": "true"` to allow only inspection tools (`validate`, `plan`, `status`, `list`).
+- `"ZARIBOX_MCP_MAX_TIMEOUT": "1800"` to raise the exec timeout cap in seconds (default: `900`).
+
 ## 3. Use it
 
-After Cursor reloads MCP servers, the agent should see tools such as `zaribox_plan`, `zaribox_create`, and `zaribox_exec`. Prefer `validate` -> `plan` -> `create` before `exec`. Destructive reconciliation needs `allow_destructive=true`; removal needs `confirm=true`.
-
-Optional: raise the exec timeout ceiling with `ZARIBOX_MCP_MAX_TIMEOUT` (seconds; default 900) in the same `env` block.
+Reload MCP servers in Cursor. The agent should see tools such as `zaribox_plan`, `zaribox_create`, and `zaribox_exec`. Follow `zaribox_validate` -> `zaribox_plan` -> `zaribox_create` before `zaribox_exec`. Destructive updates require `allow_destructive=true`; removal requires `confirm=true`.

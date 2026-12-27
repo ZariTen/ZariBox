@@ -2,20 +2,25 @@
 
 ![ZariBox](zaribox.svg)
 
-ZariBox creates and updates [Podman](https://podman.io/) containers from YAML. Use a **DevBox** for your own development environment or an **AgentBox** to run agent commands without root access or your host home.
+ZariBox creates and updates [Podman](https://podman.io/) containers from YAML files.
+
+- **DevBox:** An isolated development environment for your project. Open a shell with `zaribox enter`, with optional access to your host home, graphics, or audio.
+- **AgentBox:** A restricted sandbox for coding agents (`zaribox exec` or MCP). Runs without root, host home, or GUI, with CPU and memory limits.
 
 ## Install
 
-Install Podman and make sure `podman` is on your `PATH`. AgentBoxes use rootless Podman.
+- **Debian 13 / Fedora 45 (x86-64):** Download the `.deb` or `.rpm` from [GitHub Releases](https://github.com/ZariTen/ZariBox/releases), then run `sudo apt install ./zaribox_*.deb` or `sudo dnf install ./zaribox-*.rpm`. These packages install Podman and include `zaribox-mcp`.
+- **Nix:** `nix profile install github:ZariTen/ZariBox`
+- **Cargo (Rust 1.89+):** `cargo install --locked --git https://github.com/ZariTen/ZariBox.git`
+- **From source:** `./install.sh install` installs `zaribox` and `zaribox-mcp` into `~/.local/bin`.
 
-- Debian 13 / Fedora 45 (x86-64): download the matching package from [GitHub Releases](https://github.com/ZariTen/ZariBox/releases). Use `sudo apt install ./zaribox_*.deb` or `sudo dnf install ./zaribox-*.rpm` in the download directory. These packages install Podman as a dependency and include `zaribox-mcp`.
-- Nix: `nix profile install github:ZariTen/ZariBox`
-- Cargo (Rust 1.89+): `cargo install --locked --git https://github.com/ZariTen/ZariBox.git`
-- From a clone: `./install.sh install` installs into `~/.local/bin`.
+Other install methods require [Podman](https://podman.io/) on your `PATH` (rootless Podman for AgentBoxes). Run `zaribox doctor` to check your setup.
 
-## DevBox quick start
+## Quick start
 
-From your project directory:
+### DevBox
+
+From your project folder:
 
 ```bash
 zaribox init --desktop
@@ -23,32 +28,45 @@ zaribox create devbox.yaml
 zaribox enter devbox.yaml
 ```
 
-The starter mounts your project at `/workspace` and gives the box its own home. Sharing your host home, graphics, or audio is opt-in. See [desktop access and migration](docs/manifest.md#desktop-session-access) before rebuilding an older DevBox.
+This creates `devbox.yaml`, mounts your project at `/workspace`, and gives the box its own home directory.
 
-## AgentBox quick start
+### AgentBox
 
-From the project you want the agent to work in:
+From the project the agent will work in:
 
 ```bash
 zaribox init --agent
-zaribox plan agentbox.yaml
 zaribox create agentbox.yaml
 zaribox exec coding-agent -- python --version
 ```
 
-The Python starter uses the network to install packages. For an offline box, use a prebuilt image and follow the [AgentBox network rules](docs/manifest.md#agentbox). The [MCP setup guide](docs/mcp/) shows how to connect any local MCP client that supports stdio to one project. Start with `zaribox-mcp --read-only` to inspect boxes without granting command execution or lifecycle changes.
+Pass `--lang python`, `--lang node`, or `--lang rust` to pick a starter template. To connect an MCP client (such as Cursor or Claude Desktop), see the [MCP setup guide](docs/mcp/).
 
-## Updating a box
+## Managing boxes
 
-Edit the YAML, run `zaribox plan <file>` to preview changes, then run `zaribox create <file>` to apply them. Use `zaribox status <file>` to check the container and its last applied configuration. Package removal and rebuilds require `--force`. A rebuild replaces the container's writable layer but keeps its separate home and your bind-mounted files.
+Edit the YAML file, preview changes with `plan`, then apply them with `create`:
 
-Use `zaribox --help` for the command list or `zaribox <command> --help` for options.
+```bash
+zaribox plan devbox.yaml
+zaribox create devbox.yaml
+```
+
+| Command | Action |
+| --- | --- |
+| `zaribox status <box>` | Show container state and config drift |
+| `zaribox list` | List managed boxes |
+| `zaribox export <box>` | Save manually installed packages back to YAML |
+| `zaribox remove <box>` | Remove the container (keeps its home directory) |
+| `zaribox cleanup` | Remove expired AgentBoxes |
+
+Rebuilds replace the container layer while keeping your project files and the box home directory. Destructive changes (package removal or rebuilds) require `--force`. Run `zaribox --help` for all options.
 
 ## Docs
 
-- [Manifest reference](docs/manifest.md) for YAML fields, mount options, and AgentBox rules.
-- [Examples](examples/) and the [AgentBox schema](schema/agent-box-v1.schema.json).
-- [Operations guide](docs/operations.md) for rebuilds, status, cleanup, and command timeouts.
+- [Manifest reference](docs/manifest.md): YAML fields, desktop access (`HomeMount`, `Graphics`, `Audio`), and AgentBox rules.
+- [MCP setup guide](docs/mcp/): Connect local stdio MCP clients (start with `zaribox-mcp --read-only` to inspect without write access).
+- [Operations guide](docs/operations.md): Rebuilds, status, offline boxes, timeouts, and cleanup.
+- [Examples](examples/) and [AgentBox schema](schema/agent-box-v1.schema.json).
 
 ## Development
 
